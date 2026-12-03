@@ -77,6 +77,9 @@ func (store *historyStore) indexBatch(ctx context.Context, owner string, message
 }
 
 func (store *historyStore) search(ctx context.Context, owner, chat, query string) ([]chatMessage, error) {
+	if err := store.purgeExpired(ctx, owner); err != nil {
+		return nil, err
+	}
 	terms := strings.Fields(searchableText(query))
 	result := []chatMessage{}
 	if len(terms) == 0 || len(terms) > 12 || len(query) > 256 {
@@ -87,11 +90,15 @@ SELECT t.chat, t.id, c.peer, t.body, t.sent_at, t.outgoing
 FROM message_search s
 JOIN texts t ON t.owner=s.owner AND t.chat=s.chat AND t.id=s.id
 JOIN chats c ON c.owner=s.owner AND c.chat=s.chat
-WHERE s.owner = ?`
+WHERE s.owner = ? AND NOT EXISTS (
+	SELECT 1 FROM message_expiry e WHERE e.owner=s.owner AND e.chat=s.chat AND e.id=s.id
+)`
 	args := []any{owner}
 	if chat != "" {
 		statement += " AND s.chat = ?"
 		args = append(args, chat)
+	} else {
+		statement += " AND NOT EXISTS (SELECT 1 FROM chat_options o WHERE o.owner=s.owner AND o.chat=s.chat AND o.locked=1)"
 	}
 	for _, term := range terms {
 		statement += " AND instr(s.body, ?) > 0"
@@ -129,6 +136,9 @@ func SearchLinkMessages(path, chat, query *C.char) *C.char {
 }
 
 func (store *historyStore) around(ctx context.Context, owner, chat, id string) ([]chatMessage, error) {
+	if err := store.purgeExpired(ctx, owner); err != nil {
+		return nil, err
+	}
 	rows, err := store.db.QueryContext(ctx, `
 WITH anchor AS (
 	SELECT sent_at, id FROM texts WHERE owner = ? AND chat = ? AND id = ?
@@ -147,7 +157,14 @@ ORDER BY t.sent_at, t.id`, owner, chat, id, owner, chat, owner, chat)
 		return nil, err
 	}
 	defer rows.Close()
-	return scanHistoryRows(rows, chat)
+	result, err := scanHistoryRows(rows, chat)
+	if err != nil {
+		return nil, err
+	}
+	rows.Close()
+	_ = store.addDelivery(ctx, owner, result)
+	_ = store.decorateMessageActions(ctx, owner, result)
+	return result, nil
 }
 
 //export ReadLinkHistoryAround

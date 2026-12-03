@@ -12,15 +12,18 @@ O RetroZap dá uma nova função a um iPod que já ficou para trás nas atualiza
 
 - **Conversar pelo iPod.** Abra uma conversa individual ou um grupo, envie texto e receba respostas da sua conta vinculada. Nas conversas em grupo, cada mensagem identifica quem a enviou.
 - **Retomar conversas existentes.** O RetroZap importa o histórico que o celular disponibilizar e guarda uma cópia local por conta. Dentro de uma conversa, **Mais antigas** mostra o que já está salvo ou pede mais mensagens ao celular.
-- **Trocar anexos.** Use o seletor de Arquivos para enviar imagens JPG e PNG, documentos e figurinhas WebP estáticas. Toque em um anexo recebido para baixá-lo e abrir a prévia quando o formato for compatível.
+- **Trocar mídia e localização.** Envie imagens, figurinhas WebP estáticas, documentos, arquivos de áudio, vídeos MP4 e GIFs. Envie uma localização por coordenadas ou abra um ponto recebido no Mapas. Em **Detalhes**, a galeria reúne mídia, links e documentos da conversa.
 - **Alternar entre contas.** O menu flutuante leva a **Conversas**, **Nova** e **Contas**. Cada conta tem sua própria sessão e histórico, e as outras contas continuam conectadas enquanto o app está aberto.
 - **Acompanhar novas mensagens.** Avisos dentro do RetroZap levam à conversa certa, inclusive quando a mensagem chega em outra conta. Os contadores mostram o que ainda está por ler.
 - **Encontrar uma mensagem.** Busque pelo texto na lista de conversas ou dentro de uma conversa. Toque no resultado para abrir a mensagem no contexto em que ela chegou.
-- **Organizar conversas.** Deslize ou mantenha uma conversa pressionada para arquivar, desarquivar ou excluir. Use **Selecionar** para aplicar a mesma ação a várias conversas. Essas ações organizam o histórico local do RetroZap. A exclusão pede confirmação.
+- **Agir sobre uma mensagem.** Mantenha pressionado para responder com citação, reagir, encaminhar, editar ou apagar mensagens próprias. Favoritos e mensagens fixadas ficam no histórico local e aparecem em **Detalhes**.
+- **Acompanhar a entrega.** Veja o estado ao lado do horário da mensagem. Nos grupos, o indicador parcial sinaliza confirmação de um participante. A conversa mostra quando alguém está digitando.
+- **Organizar conversas.** Arquive, silencie, fixe e marque como não lida pelo menu da conversa. Filtre por não lidas, grupos ou conversas individuais. Use **Selecionar** para arquivar, desarquivar ou excluir várias no iPod.
+- **Gerenciar a privacidade.** Proteja a abertura de conversas locais com o código do iPod e gerencie os contatos bloqueados da conta em **Contas**. Defina quando novos textos devem desaparecer em **Detalhes**. Textos com prazo válido somem do histórico ao vencer. O seletor de anexos também oferece envio de imagem de visualização única, que é aberta pelo destinatário no WhatsApp.
 
 ## Para qual aparelho?
 
-O projeto foi criado para o **iPod touch de 6ª geração com iOS 12.5.8 e jailbreak**. A vinculação e a troca de mensagens individuais de texto já funcionaram nesse aparelho. Histórico, anexos, grupos e avisos dentro do app ainda precisam de validação nele. O histórico disponível depende do celular e da conta.
+O projeto foi criado para o **iPod touch de 6ª geração com iOS 12.5.8 e jailbreak**. A vinculação e a troca de mensagens individuais de texto já funcionaram nesse aparelho. Os recursos da versão 0.7 ainda precisam de validação no iPod. O histórico disponível depende do celular e da conta.
 
 RetroZap é um projeto independente e não tem vínculo com WhatsApp ou Meta.
 

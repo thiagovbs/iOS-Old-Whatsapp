@@ -27,6 +27,9 @@ type chatPreview struct {
 	Time          int64  `json:"time"`
 	Unread        int    `json:"unread"`
 	Archived      bool   `json:"archived"`
+	Pinned        bool   `json:"pinned"`
+	Muted         bool   `json:"muted"`
+	Locked        bool   `json:"locked"`
 	Authoritative bool   `json:"-"`
 }
 
@@ -67,8 +70,12 @@ CREATE TABLE IF NOT EXISTS chat_flags (
 	owner TEXT NOT NULL, chat TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
 	deleted_before INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner, chat)
 );
-`)
+`+chatOptionsSchema+deliverySchema+expirySchema)
 	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = initMessageActions(ctx, db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -132,6 +139,16 @@ SELECT COALESCE((SELECT deleted_before FROM chat_flags WHERE owner = ? AND chat 
 	var latest *chatMessage
 	for i := range messages {
 		message := &messages[i]
+		now := time.Now().Unix()
+		var expired bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+SELECT 1 FROM message_expiry WHERE owner=? AND chat=? AND id=? AND expires_at<=?
+)`, owner, message.Chat, message.ID, now).Scan(&expired); err != nil {
+			return nil, err
+		}
+		if expired || (message.ExpiresAt > 0 && message.ExpiresAt <= now) {
+			continue
+		}
 		cutoff, err := cutoffFor(message.Chat)
 		if err != nil {
 			return nil, err
@@ -147,7 +164,17 @@ SELECT COALESCE((SELECT deleted_before FROM chat_flags WHERE owner = ? AND chat 
 		if err != nil {
 			return nil, err
 		}
+		if message.ExpiresAt > 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO message_expiry(owner,chat,id,expires_at) VALUES(?,?,?,?)
+ON CONFLICT(owner,chat,id) DO UPDATE SET expires_at=MIN(expires_at,excluded.expires_at)`,
+				owner, message.Chat, message.ID, message.ExpiresAt); err != nil {
+				return nil, err
+			}
+		}
 		if _, err := index.ExecContext(ctx, owner, message.Chat, message.ID, searchableText(message.Text)); err != nil {
+			return nil, err
+		}
+		if err := storeMessageActionSource(ctx, tx, owner, *message); err != nil {
 			return nil, err
 		}
 		if message.Sender != "" {
@@ -167,7 +194,9 @@ ON CONFLICT(owner, chat, id) DO NOTHING`, owner, message.Chat, message.ID, messa
 					owner, message.Chat, message.ID, message.Time); err != nil {
 					return nil, err
 				}
-				latest = message
+				if message.ExpiresAt == 0 {
+					latest = message
+				}
 			}
 		}
 	}
@@ -178,15 +207,22 @@ ON CONFLICT(owner, chat, id) DO NOTHING`, owner, message.Chat, message.ID, messa
 }
 
 func (store *historyStore) previews(ctx context.Context, owner string) ([]chatPreview, error) {
+	if err := store.purgeExpired(ctx, owner); err != nil {
+		return nil, err
+	}
 	rows, err := store.db.QueryContext(ctx, `
-SELECT c.chat, c.peer, COALESCE((
-	SELECT substr(t.body, 1, 140) FROM texts t WHERE t.owner = c.owner AND t.chat = c.chat
+SELECT c.chat, CASE WHEN o.locked=1 THEN 'Conversa protegida' ELSE c.peer END, CASE WHEN o.locked=1 THEN '' ELSE COALESCE((
+	SELECT CASE WHEN EXISTS (
+		SELECT 1 FROM message_expiry e WHERE e.owner=t.owner AND e.chat=t.chat AND e.id=t.id
+	) THEN 'Mensagem temporária' ELSE substr(t.body, 1, 140) END
+	FROM texts t WHERE t.owner = c.owner AND t.chat = c.chat
 	ORDER BY t.sent_at DESC, t.id DESC LIMIT 1
-), '') AS text, c.last_time, (
+), '') END AS text, c.last_time, MAX(COALESCE(o.manual_unread, 0), (
 	SELECT COUNT(*) FROM unread_messages u WHERE u.owner = c.owner AND u.chat = c.chat
-) AS unread, COALESCE(f.archived, 0) AS archived
-FROM chats c LEFT JOIN chat_flags f ON f.owner = c.owner AND f.chat = c.chat WHERE c.owner = ?
-ORDER BY c.last_time DESC, c.chat`, owner)
+)) AS unread, COALESCE(f.archived, 0), COALESCE(o.pinned, 0), COALESCE(o.muted, 0), COALESCE(o.locked, 0)
+FROM chats c LEFT JOIN chat_flags f ON f.owner = c.owner AND f.chat = c.chat
+LEFT JOIN chat_options o ON o.owner = c.owner AND o.chat = c.chat
+WHERE c.owner = ? ORDER BY COALESCE(o.pinned, 0) DESC, c.last_time DESC, c.chat`, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +230,7 @@ ORDER BY c.last_time DESC, c.chat`, owner)
 	result := []chatPreview{}
 	for rows.Next() {
 		var chat chatPreview
-		if err := rows.Scan(&chat.Chat, &chat.Peer, &chat.Text, &chat.Time, &chat.Unread, &chat.Archived); err != nil {
+		if err := rows.Scan(&chat.Chat, &chat.Peer, &chat.Text, &chat.Time, &chat.Unread, &chat.Archived, &chat.Pinned, &chat.Muted, &chat.Locked); err != nil {
 			return nil, err
 		}
 		result = append(result, chat)
@@ -203,6 +239,9 @@ ORDER BY c.last_time DESC, c.chat`, owner)
 }
 
 func (store *historyStore) messages(ctx context.Context, owner, chat string, limit int) ([]chatMessage, bool, error) {
+	if err := store.purgeExpired(ctx, owner); err != nil {
+		return nil, false, err
+	}
 	rows, err := store.db.QueryContext(ctx, `
 SELECT t.id, t.remote, t.body, t.sent_at, t.outgoing, t.kind, t.filename, COALESCE(s.sender, '') AS sender
 FROM texts t LEFT JOIN message_senders s ON s.owner = t.owner AND s.chat = t.chat AND s.id = t.id
@@ -220,6 +259,9 @@ WHERE t.owner = ? AND t.chat = ? ORDER BY t.sent_at DESC, t.id DESC LIMIT ?`, ow
 		result = result[:limit]
 	}
 	slices.Reverse(result)
+	rows.Close()
+	_ = store.addDelivery(ctx, owner, result)
+	_ = store.decorateMessageActions(ctx, owner, result)
 	return result, more, nil
 }
 
@@ -246,6 +288,9 @@ func (account *accountSession) importHistory(ctx context.Context, client *whatsm
 			continue
 		}
 		chat := canonicalChat(ctx, client, remote)
+		if stamp := conversation.GetEphemeralSettingTimestamp(); stamp > 0 {
+			account.saveChatExpiry(ctx, client, chat, conversation.GetEphemeralExpiration(), stamp)
+		}
 		peer := chatLabel(chat, conversation.GetName())
 		preview := chatPreview{Chat: chat.String(), Peer: peer, Time: int64(conversation.GetConversationTimestamp())}
 		messages := make([]chatMessage, 0, len(conversation.GetMessages()))

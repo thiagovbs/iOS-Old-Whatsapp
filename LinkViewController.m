@@ -2,9 +2,110 @@
 #import <CoreImage/CoreImage.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuickLook/QuickLook.h>
+#import <LocalAuthentication/LocalAuthentication.h>
+#import <AVFoundation/AVFoundation.h>
+#import <ImageIO/ImageIO.h>
 #include <stdlib.h>
 #include <string.h>
 #include "qrengine.h"
+
+static BOOL MakeGIFVideo(NSURL *input, NSURL *output) {
+    NSNumber *inputSize = nil;
+    if (![input getResourceValue:&inputSize forKey:NSURLFileSizeKey error:NULL] ||
+        inputSize.unsignedLongLongValue > 20 * 1024 * 1024) return NO;
+    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)input, NULL);
+    if (!source) return NO;
+    BOOL success = NO;
+    size_t count = CGImageSourceGetCount(source);
+    if ([(__bridge NSString *)CGImageSourceGetType(source) isEqualToString:@"com.compuserve.gif"] && count > 0 && count <= 300) {
+        NSDictionary *first = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+        NSUInteger originalWidth = [first[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+        NSUInteger originalHeight = [first[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+        if (originalWidth && originalHeight && originalWidth <= 2048 && originalHeight <= 2048) {
+            double scale = MIN(1.0, 480.0 / MAX(originalWidth, originalHeight));
+            NSInteger width = MAX(2, ((NSInteger)(originalWidth * scale) / 2) * 2);
+            NSInteger height = MAX(2, ((NSInteger)(originalHeight * scale) / 2) * 2);
+            AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:output fileType:AVFileTypeMPEG4 error:NULL];
+            AVAssetWriterInput *track = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:@{
+                AVVideoCodecKey: AVVideoCodecTypeH264, AVVideoWidthKey: @(width), AVVideoHeightKey: @(height),
+                AVVideoCompressionPropertiesKey: @{AVVideoAverageBitRateKey: @600000}
+            }];
+            if ([writer canAddInput:track]) {
+                [writer addInput:track];
+                AVAssetWriterInputPixelBufferAdaptor *adaptor =
+                    [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:track
+                        sourcePixelBufferAttributes:@{
+                            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                            (__bridge NSString *)kCVPixelBufferWidthKey: @(width), (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
+                            (__bridge NSString *)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES
+                        }];
+                if ([writer startWriting]) {
+                    [writer startSessionAtSourceTime:kCMTimeZero];
+                    double seconds = 0;
+                    NSTimeInterval deadline = [NSProcessInfo processInfo].systemUptime + 25;
+                    CGColorSpaceRef colors = CGColorSpaceCreateDeviceRGB();
+                    size_t index = 0;
+                    for (; index < count; index++) {
+                        @autoreleasepool {
+                            while (!track.readyForMoreMediaData && writer.status == AVAssetWriterStatusWriting &&
+                                   [NSProcessInfo processInfo].systemUptime < deadline) {
+                                [NSThread sleepForTimeInterval:0.01];
+                            }
+                            if (!track.readyForMoreMediaData || [NSProcessInfo processInfo].systemUptime >= deadline ||
+                                seconds >= 30 || !adaptor.pixelBufferPool) break;
+                            NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, index, NULL));
+                            NSUInteger frameWidth = [properties[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+                            NSUInteger frameHeight = [properties[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+                            if (frameWidth > 2048 || frameHeight > 2048) break;
+                            NSDictionary *gif = properties[(__bridge NSString *)kCGImagePropertyGIFDictionary];
+                            NSNumber *delay = gif[(__bridge NSString *)kCGImagePropertyGIFUnclampedDelayTime] ?:
+                                gif[(__bridge NSString *)kCGImagePropertyGIFDelayTime];
+                            double duration = delay.doubleValue >= 0.02 ? delay.doubleValue : 0.1;
+                            CGImageRef frame = CGImageSourceCreateImageAtIndex(source, index,
+                                (__bridge CFDictionaryRef)@{(__bridge NSString *)kCGImageSourceShouldCache: @NO});
+                            if (!frame) break;
+                            CVPixelBufferRef buffer = NULL;
+                            if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &buffer) != kCVReturnSuccess) {
+                                CGImageRelease(frame);
+                                break;
+                            }
+                            BOOL appended = NO;
+                            if (CVPixelBufferLockBaseAddress(buffer, 0) == kCVReturnSuccess) {
+                                CGContextRef canvas = CGBitmapContextCreate(CVPixelBufferGetBaseAddress(buffer), width, height, 8,
+                                    CVPixelBufferGetBytesPerRow(buffer), colors, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+                                if (canvas) {
+                                    CGRect bounds = CGRectMake(0, 0, width, height);
+                                    CGContextSetRGBFillColor(canvas, 1, 1, 1, 1);
+                                    CGContextFillRect(canvas, bounds);
+                                    CGContextDrawImage(canvas, bounds, frame);
+                                    CGContextRelease(canvas);
+                                }
+                                CVPixelBufferUnlockBaseAddress(buffer, 0);
+                                if (canvas) appended = [adaptor appendPixelBuffer:buffer withPresentationTime:CMTimeMakeWithSeconds(seconds, 600)];
+                            }
+                            CVPixelBufferRelease(buffer);
+                            CGImageRelease(frame);
+                            if (!appended) break;
+                            seconds += duration;
+                        }
+                    }
+                    CGColorSpaceRelease(colors);
+                    if (index == count && seconds <= 30) {
+                        [writer endSessionAtSourceTime:CMTimeMakeWithSeconds(seconds, 600)];
+                        [track markAsFinished];
+                        dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+                        [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(finished); }];
+                        success = dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) == 0 &&
+                            writer.status == AVAssetWriterStatusCompleted;
+                    }
+                    if (!success && writer.status == AVAssetWriterStatusWriting) [writer cancelWriting];
+                }
+            }
+        }
+    }
+    CFRelease(source);
+    return success;
+}
 
 static UIColor *Color(NSUInteger rgb) {
     return [UIColor colorWithRed:((rgb >> 16) & 255) / 255.0
@@ -177,6 +278,36 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 @end
 
+@interface RetroGalleryController : UITableViewController
+@property (nonatomic, copy) NSArray<NSArray *> *sections;
+@property (nonatomic, copy) NSArray<NSString *> *headings;
+@property (nonatomic, copy) void (^openAttachment)(NSDictionary *);
+@end
+
+@implementation RetroGalleryController
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return self.sections.count; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.sections[section].count; }
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return self.headings[section];
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"gallery"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"gallery"];
+    NSDictionary *entry = self.sections[indexPath.section][indexPath.row];
+    cell.textLabel.text = [entry[@"filename"] length] ? entry[@"filename"] : entry[@"text"];
+    cell.detailTextLabel.text = MessageTime(entry[@"time"]);
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *entry = self.sections[indexPath.section][indexPath.row];
+    NSURL *url = entry[@"url"];
+    if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+    else if (self.openAttachment) self.openAttachment(entry);
+}
+@end
+
 @interface RetroChatController : UIViewController <UITableViewDataSource, UITableViewDelegate,
     UIDocumentPickerDelegate, QLPreviewControllerDataSource, QLPreviewControllerDelegate>
 @property (nonatomic, copy) NSString *accountPath;
@@ -199,6 +330,9 @@ static UIImage *MenuIcon(NSUInteger index) {
 @property (nonatomic, copy) NSString *lastReadID;
 @property (nonatomic, copy) NSString *historyAnchor;
 @property (nonatomic, strong) UIBarButtonItem *olderButton;
+@property (nonatomic, copy) NSDictionary *replyTarget;
+@property (nonatomic, strong) UIButton *replyPreview;
+@property (nonatomic) BOOL protectedChat;
 @end
 
 @implementation RetroChatController
@@ -208,9 +342,9 @@ static UIImage *MenuIcon(NSUInteger index) {
     self.historyLimit = 60;
     self.olderButton = [[UIBarButtonItem alloc] initWithTitle:@"Mais antigas"
         style:UIBarButtonItemStylePlain target:self action:@selector(loadOlder)];
-    UIBarButtonItem *search = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemSearch
-        target:self action:@selector(searchConversation)];
-    search.accessibilityLabel = @"Buscar na conversa";
+    UIBarButtonItem *search = [[UIBarButtonItem alloc] initWithTitle:@"Detalhes" style:UIBarButtonItemStylePlain
+        target:self action:@selector(conversationDetails)];
+    search.accessibilityLabel = @"Opções da conversa";
     self.navigationItem.rightBarButtonItems = @[search, self.olderButton];
     self.view.backgroundColor = Color(0xECE5DD);
     self.table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
@@ -240,7 +374,16 @@ static UIImage *MenuIcon(NSUInteger index) {
     [self.attach setImage:MenuIcon(1) forState:UIControlStateNormal];
     self.attach.accessibilityLabel = @"Anexar arquivo";
     [self.attach addTarget:self action:@selector(chooseAttachment) forControlEvents:UIControlEventTouchUpInside];
-    UIStackView *composer = [[UIStackView alloc] initWithArrangedSubviews:@[self.attach, self.draft, self.send]];
+    [self.table addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(messageMenu:)]];
+    UIStackView *input = [[UIStackView alloc] initWithArrangedSubviews:@[self.attach, self.draft, self.send]];
+    input.spacing = 10;
+    self.replyPreview = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.replyPreview.hidden = YES;
+    self.replyPreview.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    self.replyPreview.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.replyPreview addTarget:self action:@selector(clearReply) forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *composer = [[UIStackView alloc] initWithArrangedSubviews:@[self.replyPreview, input]];
+    composer.axis = UILayoutConstraintAxisVertical;
     composer.translatesAutoresizingMaskIntoConstraints = NO;
     composer.spacing = 10;
     composer.layoutMarginsRelativeArrangement = YES;
@@ -262,6 +405,16 @@ static UIImage *MenuIcon(NSUInteger index) {
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(moveComposer:)
                                                  name:UIKeyboardWillChangeFrameNotification object:nil];
+    if (self.protectedChat) {
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(closeProtectedChat)
+            name:UIApplicationDidEnterBackgroundNotification object:nil];
+    }
+}
+
+- (void)closeProtectedChat {
+    UINavigationController *navigation = self.navigationController;
+    [navigation dismissViewControllerAnimated:NO completion:nil];
+    [navigation popToRootViewControllerAnimated:NO];
 }
 
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
@@ -307,6 +460,7 @@ static UIImage *MenuIcon(NSUInteger index) {
     int limit = self.historyLimit;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSDictionary *history;
+        NSArray<NSString *> *typing = DecodeJSON(ReadLinkChatTyping((char *)path.fileSystemRepresentation, (char *)chat.UTF8String));
         if (anchor.length) {
             NSArray *context = DecodeJSON(ReadLinkHistoryAround((char *)path.fileSystemRepresentation,
                 (char *)chat.UTF8String, (char *)anchor.UTF8String));
@@ -316,16 +470,28 @@ static UIImage *MenuIcon(NSUInteger index) {
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.readingHistory = NO;
+            UILabel *presence = (UILabel *)self.navigationItem.titleView;
+            if (typing.count > 0) {
+                if (!presence) presence = [[UILabel alloc] init];
+                presence.text = typing.count == 1 ? [NSString stringWithFormat:@"%@ digitando…", typing.firstObject] :
+                    [NSString stringWithFormat:@"%lu pessoas digitando…", (unsigned long)typing.count];
+                presence.textColor = Color(0x075E54);
+                presence.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+                [presence sizeToFit];
+                self.navigationItem.titleView = presence;
+            } else if (presence) {
+                self.navigationItem.titleView = nil;
+            }
             if (!history || limit != self.historyLimit || ![anchor isEqualToString:self.historyAnchor ?: @""]) return;
             self.moreLocal = [history[@"more"] boolValue];
             NSArray *loaded = history[@"messages"];
             NSDictionary *last = loaded.lastObject;
-            NSString *messageID = last[@"id"];
-            if (messageID.length && ![self.lastReadID isEqualToString:messageID] &&
+            NSString *messageID = last[@"id"] ?: @"";
+            if (![self.lastReadID isEqualToString:messageID] &&
                 self.view.window && !self.presentedViewController &&
                 [UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
                 self.lastReadID = messageID;
-                long long until = [last[@"time"] longLongValue];
+                long long until = last ? [last[@"time"] longLongValue] : 1;
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                     MarkLinkChatRead((char *)path.fileSystemRepresentation, (char *)chat.UTF8String, until);
                 });
@@ -367,32 +533,79 @@ static UIImage *MenuIcon(NSUInteger index) {
     UIAlertController *choices = [UIAlertController alertControllerWithTitle:@"Enviar anexo" message:nil
                                                                 preferredStyle:UIAlertControllerStyleActionSheet];
     NSDictionary *types = @{@"image": @[@"public.jpeg", @"public.png"], @"document": @[@"public.data"],
-                            @"sticker": @[@"public.data"]};
-    NSArray *options = @[@[@"Imagem JPG ou PNG", @"image"], @[@"Documento", @"document"],
-                         @[@"Figurinha WebP estática", @"sticker"]];
+                            @"image-once": @[@"public.jpeg", @"public.png"],
+                            @"sticker": @[@"public.data"], @"audio": @[@"public.data"],
+                            @"video": @[@"public.mpeg-4"], @"gif": @[@"com.compuserve.gif"]};
+    NSArray *options = @[@[@"Imagem JPG ou PNG", @"image"], @[@"Imagem de visualização única", @"image-once"],
+                         @[@"Documento", @"document"],
+                         @[@"Figurinha WebP estática", @"sticker"], @[@"Áudio", @"audio"],
+                         @[@"Vídeo MP4", @"video"], @[@"GIF", @"gif"]];
     __weak typeof(self) weakSelf = self;
     for (NSArray *option in options) {
         [choices addAction:[UIAlertAction actionWithTitle:option[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             RetroChatController *controller = weakSelf;
             if (!controller) return;
             controller.attachmentKind = option[1];
+            UIDocumentPickerMode mode = [option[1] isEqualToString:@"image-once"] ?
+                UIDocumentPickerModeOpen : UIDocumentPickerModeImport;
             UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-                initWithDocumentTypes:types[option[1]] inMode:UIDocumentPickerModeImport];
+                initWithDocumentTypes:types[option[1]] inMode:mode];
             picker.delegate = controller;
             [controller presentViewController:picker animated:YES completion:nil];
         }]];
     }
+    [choices addAction:[UIAlertAction actionWithTitle:@"Localização" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [weakSelf chooseCoordinates];
+    }]];
     [choices addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
     choices.popoverPresentationController.sourceView = self.attach;
     choices.popoverPresentationController.sourceRect = self.attach.bounds;
     [self presentViewController:choices animated:YES completion:nil];
 }
 
+- (void)chooseCoordinates {
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Enviar localização"
+        message:@"Digite as coordenadas do local que deseja enviar." preferredStyle:UIAlertControllerStyleAlert];
+    for (NSString *placeholder in @[@"Latitude", @"Longitude"]) {
+        [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.placeholder = placeholder;
+            field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+            field.autocorrectionType = UITextAutocorrectionTypeNo;
+        }];
+    }
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakPrompt = prompt;
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Enviar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSArray<UITextField *> *fields = weakPrompt.textFields;
+        NSString *latitude = [fields.firstObject.text stringByReplacingOccurrencesOfString:@"," withString:@"."];
+        NSString *longitude = [fields.lastObject.text stringByReplacingOccurrencesOfString:@"," withString:@"."];
+        if (!latitude || !longitude) return;
+        [weakSelf sendAttachmentFile:nil coordinates:[NSString stringWithFormat:@"%@,%@", latitude, longitude] kind:@"location"];
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
+}
+
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *file = urls.firstObject;
     NSString *kind = self.attachmentKind;
     self.attachmentKind = nil;
-    if (!file || !kind || self.sending) return;
+    if (!file || !kind) return;
+    if ([kind isEqualToString:@"image-once"]) {
+        UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Enviar imagem de visualização única?"
+            message:@"A imagem será enviada como mídia de visualização única." preferredStyle:UIAlertControllerStyleAlert];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Enviar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self sendAttachmentFile:file coordinates:nil kind:kind];
+        }]];
+        [self presentViewController:confirm animated:YES completion:nil];
+        return;
+    }
+    [self sendAttachmentFile:file coordinates:nil kind:kind];
+}
+
+- (void)sendAttachmentFile:(NSURL *)file coordinates:(NSString *)coordinates kind:(NSString *)kind {
+    if (self.sending) return;
     self.sending = YES;
     self.send.enabled = NO;
     self.attach.enabled = NO;
@@ -401,15 +614,44 @@ static UIImage *MenuIcon(NSUInteger index) {
     NSString *chat = self.chat;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL access = [file startAccessingSecurityScopedResource];
-        char *raw = SendLinkAttachment((char *)path.fileSystemRepresentation, (char *)chat.UTF8String,
-                                       (char *)file.fileSystemRepresentation, (char *)kind.UTF8String);
+        NSURL *prepared = file;
+        NSURL *temporary = nil;
+        NSString *error = nil;
+        if ([kind isEqualToString:@"gif"]) {
+            temporary = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+                URLByAppendingPathComponent:[[NSUUID UUID].UUIDString stringByAppendingPathExtension:@"mp4"]];
+            if (MakeGIFVideo(file, temporary)) {
+                prepared = temporary;
+            } else {
+                error = @"Escolha um GIF de até 20 MB, 2.048 pixels por lado, 300 quadros e 30 segundos.";
+            }
+        }
+        if (!error) {
+            NSString *(^send)(const char *) = ^NSString *(const char *value) {
+                char *raw = SendLinkAttachment((char *)path.fileSystemRepresentation, (char *)chat.UTF8String,
+                                               (char *)value, (char *)kind.UTF8String);
+                NSString *message = raw ? [NSString stringWithUTF8String:raw] : nil;
+                free(raw);
+                return message;
+            };
+            if ([kind isEqualToString:@"image-once"]) {
+                NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+                __block NSString *sendError;
+                NSError *fileError = nil;
+                [coordinator coordinateReadingItemAtURL:prepared options:0 error:&fileError
+                    byAccessor:^(NSURL *readable) { sendError = send(readable.fileSystemRepresentation); }];
+                error = fileError ? @"Não foi possível abrir a imagem selecionada." : sendError;
+            } else {
+                error = send(coordinates ? coordinates.UTF8String : prepared.fileSystemRepresentation);
+            }
+        }
+        if (temporary) [[NSFileManager defaultManager] removeItemAtURL:temporary error:NULL];
         if (access) [file stopAccessingSecurityScopedResource];
-        NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
-        free(raw);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.sending = NO;
             self.navigationItem.prompt = nil;
             if (error) [self notice:error];
+            else if ([kind isEqualToString:@"image-once"]) [self notice:@"Imagem de visualização única enviada."];
             [self refresh];
         });
     });
@@ -435,8 +677,25 @@ static UIImage *MenuIcon(NSUInteger index) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    NSDictionary *entry = self.messages[indexPath.row];
-    if (![entry[@"kind"] length] || self.downloading) return;
+    [self openAttachmentEntry:self.messages[indexPath.row] presenter:self];
+}
+
+- (void)openAttachmentEntry:(NSDictionary *)entry presenter:(UIViewController *)presenter {
+    NSString *kind = entry[@"kind"];
+    if (![kind length] || self.downloading) return;
+    if ([kind isEqualToString:@"location"]) {
+        NSArray<NSString *> *lines = [entry[@"text"] componentsSeparatedByString:@"\n"];
+        if (lines.count < 2) return;
+        NSString *coordinates = [lines[1] stringByReplacingOccurrencesOfString:@" " withString:@""];
+        NSURLComponents *map = [NSURLComponents componentsWithString:@"maps://"];
+        map.queryItems = @[[NSURLQueryItem queryItemWithName:@"ll" value:coordinates],
+                           [NSURLQueryItem queryItemWithName:@"q" value:@"Localização"]];
+        NSURL *url = map.URL;
+        if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL opened) {
+            if (!opened) [self notice:entry[@"text"]];
+        }];
+        return;
+    }
     [self.view endEditing:YES];
     self.downloading = YES;
     self.navigationItem.prompt = @"Baixando anexo…";
@@ -457,21 +716,21 @@ static UIImage *MenuIcon(NSUInteger index) {
             self.navigationItem.prompt = nil;
             if (!preview) { [self notice:error ?: @"Não foi possível abrir o anexo."]; return; }
             self.previewURL = preview;
-            if (!self.view.window || self.presentedViewController) { [self discardPreview]; return; }
+            if (!presenter.view.window || presenter.presentedViewController) { [self discardPreview]; return; }
             if ([QLPreviewController canPreviewItem:preview]) {
                 QLPreviewController *viewer = [[QLPreviewController alloc] init];
                 viewer.dataSource = self;
                 viewer.delegate = self;
-                [self presentViewController:viewer animated:YES completion:nil];
+                [presenter presentViewController:viewer animated:YES completion:nil];
             } else {
                 UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[preview] applicationActivities:nil];
-                share.popoverPresentationController.sourceView = self.view;
-                share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+                share.popoverPresentationController.sourceView = presenter.view;
+                share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(presenter.view.bounds), CGRectGetMidY(presenter.view.bounds), 1, 1);
                 __weak typeof(self) weakSelf = self;
                 share.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *error) {
                     [weakSelf discardPreview];
                 };
-                [self presentViewController:share animated:YES completion:nil];
+                [presenter presentViewController:share animated:YES completion:nil];
             }
         });
     });
@@ -508,6 +767,129 @@ static UIImage *MenuIcon(NSUInteger index) {
     });
 }
 
+- (void)conversationDetails {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:self.title message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Mídia, links e documentos" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self openGallery];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Fixadas e favoritas" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self openMarkedMessages];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Buscar na conversa" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self searchConversation];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Mensagens temporárias" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self chooseExpiry];
+    }]];
+    if (![self.chat hasSuffix:@"@g.us"]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Bloquear contato" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+            [self confirmContactBlock];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.firstObject;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)chooseExpiry {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Mensagens temporárias"
+        message:@"O prazo vale para novos textos enviados nesta conversa." preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *options = @[@[@"24 horas", @86400], @[@"7 dias", @604800], @[@"90 dias", @7776000], @[@"Desativar", @0]];
+    for (NSArray *option in options) {
+        [sheet addAction:[UIAlertAction actionWithTitle:option[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            NSString *path = self.accountPath, *chat = self.chat;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                int seconds = [option[1] intValue];
+                char *raw = SetLinkChatExpiry((char *)path.fileSystemRepresentation, (char *)chat.UTF8String, seconds);
+                NSString *message = raw ? [NSString stringWithUTF8String:raw] :
+                    (seconds ? [NSString stringWithFormat:@"Prazo de %@ ativado.", option[0]] : @"Prazo desativado.");
+                free(raw);
+                dispatch_async(dispatch_get_main_queue(), ^{ if (self.view.window) [self notice:message]; });
+            });
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.firstObject;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)confirmContactBlock {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Bloquear contato?"
+        message:@"O bloqueio será aplicado à conta vinculada." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Bloquear" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        NSString *path = self.accountPath, *chat = self.chat;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            char *raw = SetLinkContactBlocked((char *)path.fileSystemRepresentation, (char *)chat.UTF8String, 1);
+            NSString *message = raw ? [NSString stringWithUTF8String:raw] : @"Contato bloqueado.";
+            free(raw);
+            dispatch_async(dispatch_get_main_queue(), ^{ if (self.view.window) [self notice:message]; });
+        });
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)openGallery {
+    NSString *path = self.accountPath, *chat = self.chat;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *items = DecodeJSON(ReadLinkGallery((char *)path.fileSystemRepresentation, (char *)chat.UTF8String));
+        NSMutableArray *media = [NSMutableArray array], *links = [NSMutableArray array], *documents = [NSMutableArray array];
+        NSDataDetector *detector = [NSDataDetector dataDetectorWithTypes:NSTextCheckingTypeLink error:NULL];
+        for (NSDictionary *entry in items) {
+            NSString *kind = entry[@"kind"], *body = entry[@"text"];
+            if ([kind isEqualToString:@"document"]) [documents addObject:entry];
+            else if (kind.length) [media addObject:entry];
+            [detector enumerateMatchesInString:body options:0 range:NSMakeRange(0, body.length)
+                usingBlock:^(NSTextCheckingResult *match, NSMatchingFlags flags, BOOL *stop) {
+                    NSString *scheme = match.URL.scheme.lowercaseString;
+                    if ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"]) {
+                        [links addObject:@{@"url": match.URL, @"text": match.URL.absoluteString, @"time": entry[@"time"]}];
+                    }
+                }];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.navigationController.topViewController != self) return;
+            if (!items) { [self notice:@"Não foi possível consultar a galeria."]; return; }
+            RetroGalleryController *gallery = [[RetroGalleryController alloc] initWithStyle:UITableViewStyleGrouped];
+            gallery.title = @"Mídia, links e documentos";
+            gallery.headings = @[@"Mídia", @"Links", @"Documentos"];
+            gallery.sections = @[media, links, documents];
+            __weak RetroGalleryController *viewer = gallery;
+            __weak typeof(self) weakSelf = self;
+            gallery.openAttachment = ^(NSDictionary *entry) {
+                [weakSelf openAttachmentEntry:entry presenter:viewer];
+            };
+            [self.navigationController pushViewController:gallery animated:YES];
+        });
+    });
+}
+
+- (void)openMarkedMessages {
+    NSString *path = self.accountPath, *chat = self.chat;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *items = DecodeJSON(ReadLinkMarkedMessages((char *)path.fileSystemRepresentation, (char *)chat.UTF8String));
+        NSMutableArray *pinned = [NSMutableArray array], *starred = [NSMutableArray array];
+        for (NSDictionary *entry in items) {
+            if ([entry[@"pinned"] boolValue]) [pinned addObject:entry];
+            if ([entry[@"starred"] boolValue]) [starred addObject:entry];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.navigationController.topViewController != self) return;
+            if (!items) { [self notice:@"Não foi possível consultar as mensagens."]; return; }
+            RetroGalleryController *list = [[RetroGalleryController alloc] initWithStyle:UITableViewStyleGrouped];
+            list.title = @"Fixadas e favoritas";
+            list.headings = @[@"Fixadas", @"Favoritas"];
+            list.sections = @[pinned, starred];
+            __weak typeof(self) weakSelf = self;
+            list.openAttachment = ^(NSDictionary *entry) {
+                weakSelf.historyAnchor = entry[@"id"];
+                [weakSelf.navigationController popViewControllerAnimated:YES];
+            };
+            [self.navigationController pushViewController:list animated:YES];
+        });
+    });
+}
+
 - (void)searchConversation {
     RetroSearchController *controller = [[RetroSearchController alloc] initWithStyle:UITableViewStylePlain];
     controller.accountPath = self.accountPath;
@@ -528,12 +910,16 @@ static UIImage *MenuIcon(NSUInteger index) {
     self.send.enabled = NO;
     NSString *accountPath = self.accountPath;
     NSString *chat = self.chat;
+    NSDictionary *reply = self.replyTarget;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        char *raw = SendLinkText((char *)accountPath.fileSystemRepresentation, (char *)chat.UTF8String, (char *)text.UTF8String);
+        char *raw = reply ? ApplyLinkMessageAction((char *)accountPath.fileSystemRepresentation, (char *)chat.UTF8String,
+            (char *)[reply[@"id"] UTF8String], "reply", (char *)text.UTF8String) :
+            SendLinkText((char *)accountPath.fileSystemRepresentation, (char *)chat.UTF8String, (char *)text.UTF8String);
         NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
         free(raw);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.sending = NO;
+            if (!error && reply && [self.replyTarget isEqualToDictionary:reply]) [self clearReply];
             if (!error && [[self.draft.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] isEqualToString:text]) {
                 self.draft.text = @"";
             }
@@ -544,6 +930,154 @@ static UIImage *MenuIcon(NSUInteger index) {
                 [self presentViewController:alert animated:YES completion:nil];
             }
             [self refresh];
+        });
+    });
+}
+
+- (void)clearReply {
+    self.replyTarget = nil;
+    self.replyPreview.hidden = YES;
+}
+
+- (void)replyToMessage:(NSDictionary *)entry {
+    if (!self.send.enabled) return;
+    self.replyTarget = entry;
+    [self.replyPreview setTitle:[@"×   " stringByAppendingString:entry[@"text"] ?: @"Mensagem"] forState:UIControlStateNormal];
+    self.replyPreview.hidden = NO;
+    [self.draft becomeFirstResponder];
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *entry = self.messages[indexPath.row];
+    if ([entry[@"revoked"] boolValue] || !self.send.enabled) return nil;
+    UIContextualAction *reply = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
+        title:@"Responder" handler:^(UIContextualAction *action, UIView *view, void (^completion)(BOOL)) {
+            completion(YES);
+            [self replyToMessage:entry];
+        }];
+    reply.backgroundColor = Color(0x075E54);
+    return [UISwipeActionsConfiguration configurationWithActions:@[reply]];
+}
+
+- (void)applyMessageAction:(NSString *)action entry:(NSDictionary *)entry value:(NSString *)value {
+    NSString *path = self.accountPath, *chat = self.chat, *identifier = entry[@"id"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *raw = ApplyLinkMessageAction((char *)path.fileSystemRepresentation, (char *)chat.UTF8String,
+            (char *)identifier.UTF8String, (char *)action.UTF8String, (char *)(value ?: @"").UTF8String);
+        NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
+        free(raw);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error && self.view.window) [self notice:error];
+            [self refresh];
+        });
+    });
+}
+
+- (void)messageMenu:(UILongPressGestureRecognizer *)press {
+    if (press.state != UIGestureRecognizerStateBegan || self.presentedViewController) return;
+    CGPoint point = [press locationInView:self.table];
+    NSIndexPath *index = [self.table indexPathForRowAtPoint:point];
+    if (!index || index.row >= (NSInteger)self.messages.count) return;
+    NSDictionary *entry = self.messages[index.row];
+    if ([entry[@"revoked"] boolValue]) return;
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:nil message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Responder" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self replyToMessage:entry];
+    }]];
+    NSArray *options = @[
+        @[[entry[@"starred"] boolValue] ? @"Tirar dos favoritos" : @"Favoritar", [entry[@"starred"] boolValue] ? @"unstar" : @"star"],
+        @[[entry[@"pinned"] boolValue] ? @"Desafixar mensagem" : @"Fixar mensagem", [entry[@"pinned"] boolValue] ? @"unpin" : @"pin"]
+    ];
+    for (NSArray *option in options) {
+        [menu addAction:[UIAlertAction actionWithTitle:option[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self applyMessageAction:option[1] entry:entry value:nil];
+        }]];
+    }
+    [menu addAction:[UIAlertAction actionWithTitle:@"Reagir" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self presentMessageChoice:@"Reagir" action:@"react" entry:entry];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Encaminhar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self presentMessageChoice:@"Encaminhar para" action:@"forward" entry:entry];
+    }]];
+    if ([entry[@"outgoing"] boolValue]) {
+        if (![entry[@"kind"] length]) {
+            [menu addAction:[UIAlertAction actionWithTitle:@"Editar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [self presentMessageChoice:@"Editar mensagem" action:@"edit" entry:entry];
+            }]];
+        }
+        [menu addAction:[UIAlertAction actionWithTitle:@"Apagar para todos" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+            [self presentMessageChoice:@"Apagar para todos?" action:@"revoke" entry:entry];
+        }]];
+    }
+    [menu addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    menu.popoverPresentationController.sourceView = self.table;
+    menu.popoverPresentationController.sourceRect = CGRectMake(point.x, point.y, 1, 1);
+    [self presentViewController:menu animated:YES completion:nil];
+}
+
+- (void)presentMessageChoice:(NSString *)title action:(NSString *)action entry:(NSDictionary *)entry {
+    BOOL forward = [action isEqualToString:@"forward"], react = [action isEqualToString:@"react"];
+    BOOL edit = [action isEqualToString:@"edit"];
+    if (forward) {
+        [self chooseForwardDestinationFor:entry];
+        return;
+    }
+    UIAlertController *choice = [UIAlertController alertControllerWithTitle:title message:nil
+        preferredStyle:react ? UIAlertControllerStyleActionSheet : UIAlertControllerStyleAlert];
+    if (react) {
+        for (NSString *emoji in @[@"👍", @"❤️", @"😂", @"😮", @"😢", @"🙏"]) {
+            [choice addAction:[UIAlertAction actionWithTitle:emoji style:UIAlertActionStyleDefault handler:^(UIAlertAction *item) {
+                [self applyMessageAction:action entry:entry value:emoji];
+            }]];
+        }
+        if ([entry[@"reaction"] length]) {
+            [choice addAction:[UIAlertAction actionWithTitle:@"Remover reação" style:UIAlertActionStyleDefault handler:^(UIAlertAction *item) {
+                [self applyMessageAction:action entry:entry value:@""];
+            }]];
+        }
+    } else {
+        if (edit) [choice addTextFieldWithConfigurationHandler:^(UITextField *field) { field.text = entry[@"text"]; }];
+        __weak UIAlertController *weakChoice = choice;
+        [choice addAction:[UIAlertAction actionWithTitle:edit ? @"Salvar" : @"Apagar"
+            style:edit ? UIAlertActionStyleDefault : UIAlertActionStyleDestructive handler:^(UIAlertAction *item) {
+                [self applyMessageAction:action entry:entry value:weakChoice.textFields.firstObject.text];
+            }]];
+    }
+    [choice addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    choice.popoverPresentationController.sourceView = self.view;
+    choice.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:choice animated:YES completion:nil];
+}
+
+- (void)chooseForwardDestinationFor:(NSDictionary *)entry {
+    NSString *path = self.accountPath;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *chats = DecodeJSON(ReadLinkChats((char *)path.fileSystemRepresentation));
+        NSMutableArray *destinations = [NSMutableArray array];
+        for (NSDictionary *chat in chats) {
+            if ([chat[@"locked"] boolValue]) continue;
+            [destinations addObject:@{@"text": chat[@"peer"], @"chat": chat[@"chat"], @"time": chat[@"time"]}];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.navigationController.topViewController != self) return;
+            if (!destinations.count) { [self notice:@"Nenhuma conversa disponível para encaminhar."]; return; }
+            RetroGalleryController *picker = [[RetroGalleryController alloc] initWithStyle:UITableViewStylePlain];
+            picker.title = @"Encaminhar para";
+            picker.headings = @[@"Conversas"];
+            picker.sections = @[destinations];
+            __weak RetroGalleryController *weakPicker = picker;
+            __weak typeof(self) weakSelf = self;
+            picker.openAttachment = ^(NSDictionary *destination) {
+                UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Encaminhar mensagem?"
+                    message:destination[@"text"] preferredStyle:UIAlertControllerStyleAlert];
+                [confirm addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+                [confirm addAction:[UIAlertAction actionWithTitle:@"Encaminhar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                    [weakSelf.navigationController popViewControllerAnimated:YES];
+                    [weakSelf applyMessageAction:@"forward" entry:entry value:destination[@"chat"]];
+                }]];
+                [weakPicker presentViewController:confirm animated:YES completion:nil];
+            };
+            [self.navigationController pushViewController:picker animated:YES];
         });
     });
 }
@@ -567,11 +1101,29 @@ static UIImage *MenuIcon(NSUInteger index) {
     sender.textColor = Color(0x075E54);
     sender.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UILabel *time = [[UILabel alloc] init];
-    time.text = MessageTime(entry[@"time"]);
+    NSInteger delivery = [entry[@"delivery"] integerValue];
+    NSString *ticks = outgoing ? (delivery >= 4 ? @"  ✓✓·" : delivery > 1 ? @"  ✓✓" : @"  ✓") : @"";
+    time.text = [NSString stringWithFormat:@"%@%@%@%@%@", [entry[@"pinned"] boolValue] ? @"Fixada · " : @"",
+        [entry[@"starred"] boolValue] ? @"★ " : @"", [entry[@"edited"] boolValue] ? @"Editada · " : @"",
+        MessageTime(entry[@"time"]), ticks];
     time.textColor = Color(0x52615E);
+    if (delivery == 3 || delivery == 5) time.textColor = Color(0x056B91);
+    NSArray *status = @[@"", @"Enviada", @"Entregue", @"Lida", @"Entregue a participante", @"Lida por participante"];
+    if (outgoing && delivery >= 0 && delivery < (NSInteger)status.count) {
+        time.accessibilityLabel = [NSString stringWithFormat:@"%@ %@", MessageTime(entry[@"time"]), status[delivery]];
+    }
     time.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
     time.textAlignment = NSTextAlignmentRight;
-    UIStackView *tile = [[UIStackView alloc] initWithArrangedSubviews:@[sender, body, time]];
+    UILabel *quote = [[UILabel alloc] init];
+    quote.text = [entry[@"quoted"] length] ? [@"↳ " stringByAppendingString:entry[@"quoted"]] : nil;
+    quote.hidden = !quote.text.length;
+    quote.numberOfLines = 2;
+    quote.textColor = Color(0x075E54);
+    quote.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+    UILabel *reaction = [[UILabel alloc] init];
+    reaction.text = entry[@"reaction"];
+    reaction.hidden = !reaction.text.length;
+    UIStackView *tile = [[UIStackView alloc] initWithArrangedSubviews:@[sender, quote, body, reaction, time]];
     tile.axis = UILayoutConstraintAxisVertical;
     tile.spacing = 3;
     tile.layoutMarginsRelativeArrangement = YES;
@@ -603,6 +1155,7 @@ static UIImage *MenuIcon(NSUInteger index) {
 @end
 
 @interface RetroHomeController : UIViewController <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
+@property (nonatomic) NSInteger chatFilter;
 @property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) UILabel *hint;
 @property (nonatomic, strong) UILabel *linkStatus;
@@ -868,7 +1421,10 @@ static UIImage *MenuIcon(NSUInteger index) {
             if (archived != self.showingArchived) continue;
             NSString *subtitle = [message[@"text"] length] ? message[@"text"] : @"Abra para ver a conversa";
             BOOL group = [message[@"chat"] hasSuffix:@"@g.us"];
-            [rows addObject:@{@"chat": message[@"chat"], @"title": message[@"peer"],
+            if ((self.chatFilter == 1 && [message[@"unread"] integerValue] == 0) ||
+                (self.chatFilter == 2 && !group) || (self.chatFilter == 3 && group)) continue;
+            [rows addObject:@{@"chat": message[@"chat"], @"title": message[@"peer"], @"locked": message[@"locked"] ?: @NO,
+                              @"pinned": message[@"pinned"] ?: @NO, @"muted": message[@"muted"] ?: @NO,
                               @"subtitle": group ? [@"Grupo · " stringByAppendingString:subtitle] : subtitle,
                               @"time": MessageTime(message[@"time"]), @"unread": message[@"unread"] ?: @0}];
         }
@@ -953,7 +1509,10 @@ static UIImage *MenuIcon(NSUInteger index) {
 - (void)updateChatActions {
     if (self.showingAccounts) {
         self.navigationItem.leftBarButtonItem = nil;
-        self.navigationItem.rightBarButtonItem = nil;
+        if (self.navigationItem.rightBarButtonItem.action != @selector(showBlockedContacts)) {
+            self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Bloqueados"
+                style:UIBarButtonItemStylePlain target:self action:@selector(showBlockedContacts)];
+        }
         return;
     }
     if (self.table.isEditing) {
@@ -972,7 +1531,11 @@ static UIImage *MenuIcon(NSUInteger index) {
         return;
     }
     if (!self.showingArchived) {
-        self.navigationItem.leftBarButtonItem = nil;
+        if (self.navigationItem.leftBarButtonItem.action != @selector(chooseChatFilter)) {
+            self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Filtrar"
+                style:UIBarButtonItemStylePlain target:self action:@selector(chooseChatFilter)];
+        }
+        self.navigationItem.leftBarButtonItem.title = @[@"Filtrar", @"Não lidas", @"Grupos", @"Individuais"][self.chatFilter];
     } else if (self.navigationItem.leftBarButtonItem.action != @selector(showChats)) {
         self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Conversas"
             style:UIBarButtonItemStylePlain target:self action:@selector(showChats)];
@@ -985,6 +1548,66 @@ static UIImage *MenuIcon(NSUInteger index) {
             style:UIBarButtonItemStylePlain target:self action:@selector(beginChatSelection)];
     }
     self.navigationItem.rightBarButtonItem.enabled = !self.chatActionPending;
+}
+
+- (void)showBlockedContacts {
+    NSString *path = self.activePath;
+    if (!path || self.presentedViewController) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *contacts = DecodeJSON(ReadLinkBlockedContacts((char *)path.fileSystemRepresentation));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self.activePath isEqualToString:path] || !self.showingAccounts || self.presentedViewController) return;
+            NSString *message = contacts.count ? @"Selecione um contato para desbloquear." :
+                (contacts ? @"Nenhum contato bloqueado nesta conta." : @"Conecte a conta para consultar a lista.");
+            UIAlertController *list = [UIAlertController alertControllerWithTitle:@"Contatos bloqueados" message:message
+                preferredStyle:contacts.count ? UIAlertControllerStyleActionSheet : UIAlertControllerStyleAlert];
+            for (NSDictionary *contact in contacts) {
+                [list addAction:[UIAlertAction actionWithTitle:contact[@"name"] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                    [self confirmUnblockContact:contact path:path];
+                }]];
+            }
+            [list addAction:[UIAlertAction actionWithTitle:contacts.count ? @"Cancelar" : @"OK" style:UIAlertActionStyleCancel handler:nil]];
+            list.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItem;
+            [self presentViewController:list animated:YES completion:nil];
+        });
+    });
+}
+
+- (void)confirmUnblockContact:(NSDictionary *)contact path:(NSString *)path {
+    if (![self.activePath isEqualToString:path]) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Desbloquear contato?"
+        message:contact[@"name"] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Desbloquear" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            char *raw = SetLinkContactBlocked((char *)path.fileSystemRepresentation, (char *)[contact[@"id"] UTF8String], 0);
+            NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
+            free(raw);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (![self.activePath isEqualToString:path] || !self.view.window || self.presentedViewController) return;
+                if (!error) { [self showBlockedContacts]; return; }
+                UIAlertController *result = [UIAlertController alertControllerWithTitle:@"RetroZap" message:error
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [result addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                [self presentViewController:result animated:YES completion:nil];
+            });
+        });
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)chooseChatFilter {
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Filtrar conversas" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *titles = @[@"Todas", @"Não lidas", @"Grupos", @"Individuais"];
+    for (NSInteger index = 0; index < (NSInteger)titles.count; index++) {
+        [menu addAction:[UIAlertAction actionWithTitle:titles[index] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            self.chatFilter = index;
+            [self refresh];
+        }]];
+    }
+    [menu addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    menu.popoverPresentationController.barButtonItem = self.navigationItem.leftBarButtonItem;
+    [self presentViewController:menu animated:YES completion:nil];
 }
 
 - (void)beginChatSelection {
@@ -1017,6 +1640,31 @@ static UIImage *MenuIcon(NSUInteger index) {
     __weak typeof(self) weakSelf = self;
     [menu addAction:[UIAlertAction actionWithTitle:self.showingArchived ? @"Desarquivar" : @"Arquivar"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [weakSelf applyChatAction:archive chats:chats path:path]; }]];
+    if (chats.count == 1) {
+        NSDictionary *entry = nil;
+        for (NSDictionary *row in self.rows) {
+            if ([row[@"chat"] isEqualToString:chats.firstObject]) {
+                entry = row;
+                break;
+            }
+        }
+        BOOL pinned = [entry[@"pinned"] boolValue], muted = [entry[@"muted"] boolValue];
+        BOOL locked = [entry[@"locked"] boolValue];
+        NSArray *options = @[@[pinned ? @"Desafixar" : @"Fixar", pinned ? @"unpin" : @"pin"],
+                             @[muted ? @"Reativar avisos" : @"Silenciar", muted ? @"unmute" : @"mute"],
+                             @[@"Marcar como não lida", @"unread"]];
+        for (NSArray *option in options) {
+            [menu addAction:[UIAlertAction actionWithTitle:option[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [weakSelf applyChatAction:option[1] chats:chats path:path];
+            }]];
+        }
+        [menu addAction:[UIAlertAction actionWithTitle:locked ? @"Desproteger conversa" : @"Proteger conversa"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [weakSelf authenticateConversation:^{
+                    [weakSelf applyChatAction:locked ? @"unlock" : @"lock" chats:chats path:path];
+                }];
+            }]];
+    }
     [menu addAction:[UIAlertAction actionWithTitle:@"Excluir" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             [weakSelf confirmChatDeletion:chats path:path];
@@ -1054,8 +1702,10 @@ static UIImage *MenuIcon(NSUInteger index) {
     self.chatActionPending = YES;
     [self updateChatActions];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        char *raw = ApplyLinkChatAction((char *)path.fileSystemRepresentation, (char *)action.UTF8String,
-                                        (char *)selection.UTF8String);
+        BOOL groupAction = [@[@"archive", @"restore", @"delete"] containsObject:action];
+        char *raw = groupAction ? ApplyLinkChatAction((char *)path.fileSystemRepresentation, (char *)action.UTF8String,
+                                        (char *)selection.UTF8String) :
+            ApplyLinkChatOption((char *)path.fileSystemRepresentation, (char *)chats.firstObject.UTF8String, (char *)action.UTF8String);
         NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
         free(raw);
         NSArray *chats = error ? nil : DecodeJSON(ReadLinkChats((char *)path.fileSystemRepresentation));
@@ -1126,12 +1776,52 @@ static UIImage *MenuIcon(NSUInteger index) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)authenticateConversation:(void (^)(void))completion {
+    LAContext *context = [[LAContext alloc] init];
+    LAPolicy policy = LAPolicyDeviceOwnerAuthentication;
+    if (![context canEvaluatePolicy:policy error:NULL]) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Conversa protegida"
+            message:@"Configure um código de acesso no iPod para usar esta opção." preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    [context evaluatePolicy:policy localizedReason:@"Autorize o acesso à conversa do RetroZap."
+        reply:^(BOOL success, NSError *error) {
+            if (success) dispatch_async(dispatch_get_main_queue(), completion);
+        }];
+}
+
 - (void)openChat:(NSString *)chat title:(NSString *)title {
+    [self openChat:chat title:title anchor:nil path:self.activePath];
+}
+
+- (void)openChat:(NSString *)chat title:(NSString *)title anchor:(NSString *)anchor path:(NSString *)path {
+    if (!chat.length || !path.length) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int locked = ReadLinkChatLock((char *)path.fileSystemRepresentation, (char *)chat.UTF8String);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self.activePath isEqualToString:path] || (!self.view.window && !anchor.length)) return;
+            if (locked < 0) return;
+            void (^open)(void) = ^{
+                if (![self.activePath isEqualToString:path]) return;
+                [self showChatController:chat title:title anchor:anchor path:path protectedChat:locked != 0];
+            };
+            if (locked) [self authenticateConversation:open];
+            else open();
+        });
+    });
+}
+
+- (void)showChatController:(NSString *)chat title:(NSString *)title anchor:(NSString *)anchor path:(NSString *)path protectedChat:(BOOL)protectedChat {
     RetroChatController *controller = [[RetroChatController alloc] init];
-    controller.accountPath = self.activePath;
+    controller.accountPath = path;
     controller.chat = chat;
-    controller.title = title;
-    [self.navigationController pushViewController:controller animated:YES];
+    controller.title = protectedChat ? @"Conversa protegida" : title;
+    controller.protectedChat = protectedChat;
+    controller.historyAnchor = anchor;
+    if (anchor.length) [self.navigationController setViewControllers:@[self, controller] animated:YES];
+    else [self.navigationController pushViewController:controller animated:YES];
 }
 
 - (void)searchAllChats {
@@ -1141,14 +1831,7 @@ static UIImage *MenuIcon(NSUInteger index) {
     NSString *path = self.activePath;
     __weak typeof(self) weakSelf = self;
     search.openMatch = ^(NSDictionary *result) {
-        UINavigationController *navigation = weakSelf.navigationController;
-        RetroChatController *chat = [[RetroChatController alloc] init];
-        chat.accountPath = path;
-        chat.chat = result[@"chat"];
-        chat.title = result[@"peer"];
-        chat.historyAnchor = result[@"id"];
-        RetroHomeController *home = weakSelf;
-        if (navigation && home) [navigation setViewControllers:@[home, chat] animated:YES];
+        [weakSelf openChat:result[@"chat"] title:result[@"peer"] anchor:result[@"id"] path:path];
     };
     [self.navigationController pushViewController:search animated:YES];
 }
@@ -1213,7 +1896,10 @@ static UIImage *MenuIcon(NSUInteger index) {
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"conversation"];
     cell.textLabel.text = row[@"title"];
     NSString *time = row[@"time"];
-    cell.detailTextLabel.text = time.length ? [NSString stringWithFormat:@"%@  ·  %@", time, row[@"subtitle"]] : row[@"subtitle"];
+    NSString *prefix = [NSString stringWithFormat:@"%@%@", [row[@"pinned"] boolValue] ? @"Fixada · " : @"",
+                         [row[@"muted"] boolValue] ? @"Silenciada · " : @""];
+    cell.detailTextLabel.text = time.length ? [NSString stringWithFormat:@"%@%@  ·  %@", prefix, time, row[@"subtitle"]] :
+        [prefix stringByAppendingString:row[@"subtitle"] ?: @""];
     cell.detailTextLabel.textColor = Color(0x52615E);
     NSInteger unread = [row[@"unread"] integerValue];
     cell.accessoryView = nil;

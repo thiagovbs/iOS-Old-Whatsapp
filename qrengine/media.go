@@ -7,13 +7,16 @@ import "C"
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	_ "image/jpeg"
 	"image/png"
+	"math"
 	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -32,7 +35,16 @@ type downloadable interface {
 	GetFileLength() uint64
 }
 
+func hasViewOnceAttachment(message *waE2E.Message) bool {
+	return message.GetViewOnceMessage() != nil || message.GetViewOnceMessageV2() != nil ||
+		message.GetViewOnceMessageV2Extension() != nil || message.GetImageMessage().GetViewOnce() ||
+		message.GetAudioMessage().GetViewOnce() || message.GetVideoMessage().GetViewOnce()
+}
+
 func downloadInfo(message *waE2E.Message) (downloadable, string, string) {
+	if hasViewOnceAttachment(message) {
+		return nil, "", ""
+	}
 	if sticker := message.GetStickerMessage(); sticker != nil {
 		return sticker, "sticker", "figurinha.webp"
 	}
@@ -46,7 +58,85 @@ func downloadInfo(message *waE2E.Message) (downloadable, string, string) {
 	if document := message.GetDocumentMessage(); document != nil {
 		return document, "document", safeAttachmentName(document.GetFileName())
 	}
+	if audio := message.GetAudioMessage(); audio != nil {
+		return audio, "audio", "audio" + audioExtension(audio.GetMimetype())
+	}
+	if video := message.GetVideoMessage(); video != nil {
+		if video.GetGifPlayback() {
+			return video, "gif", "animacao.mp4"
+		}
+		return video, "video", "video.mp4"
+	}
 	return nil, "", ""
+}
+
+func audioExtension(mimeType string) string {
+	base, _, _ := mime.ParseMediaType(mimeType)
+	switch base {
+	case "audio/aac", "audio/aacp":
+		return ".aac"
+	case "audio/mp4", "audio/m4a", "audio/x-m4a":
+		return ".m4a"
+	case "audio/mpeg", "audio/mp3":
+		return ".mp3"
+	case "audio/ogg", "audio/opus", "application/ogg":
+		return ".ogg"
+	case "audio/wav", "audio/wave", "audio/x-wav":
+		return ".wav"
+	case "audio/amr":
+		return ".amr"
+	default:
+		return ".audio"
+	}
+}
+
+func outgoingAudioMIME(data []byte) string {
+	// ADTS frames and MP3 frames start with a sync word. The MPEG layer
+	// bits distinguish the formats when an MP3 has no ID3 tag.
+	if len(data) >= 7 && data[0] == 0xff {
+		switch {
+		case data[1]&0xf6 == 0xf0:
+			return "audio/aac"
+		case data[1]&0xe0 == 0xe0 && data[1]&0x18 != 0x08 && data[1]&0x06 != 0 &&
+			data[2]&0xf0 != 0xf0 && data[2]&0x0c != 0x0c:
+			return "audio/mpeg"
+		}
+	}
+	switch http.DetectContentType(data) {
+	case "audio/mpeg":
+		return "audio/mpeg"
+	case "video/mp4":
+		return "audio/mp4"
+	case "application/ogg":
+		if len(data) >= 28 {
+			packetStart := 27 + int(data[26])
+			if packetStart < len(data) && bytes.HasPrefix(data[packetStart:], []byte("OpusHead")) {
+				return "audio/ogg; codecs=opus"
+			}
+		}
+	}
+	if len(data) >= 12 && string(data[4:12]) == "ftypM4A " {
+		return "audio/mp4"
+	}
+	return ""
+}
+
+func validCoordinates(latitude, longitude float64) bool {
+	return !math.IsNaN(latitude) && !math.IsNaN(longitude) &&
+		math.Abs(latitude) <= 90 && math.Abs(longitude) <= 180
+}
+
+func parseLocation(value string) *waE2E.LocationMessage {
+	lat, lon, ok := strings.Cut(value, ",")
+	if !ok {
+		return nil
+	}
+	latitude, latErr := strconv.ParseFloat(strings.TrimSpace(lat), 64)
+	longitude, lonErr := strconv.ParseFloat(strings.TrimSpace(lon), 64)
+	if latErr != nil || lonErr != nil || !validCoordinates(latitude, longitude) {
+		return nil
+	}
+	return &waE2E.LocationMessage{DegreesLatitude: proto.Float64(latitude), DegreesLongitude: proto.Float64(longitude)}
 }
 
 func safeAttachmentName(name string) string {
@@ -63,14 +153,35 @@ func safeAttachmentName(name string) string {
 }
 
 func describeAttachment(result *chatMessage, message *waE2E.Message) bool {
-	_, kind, name := downloadInfo(message)
+	if location := message.GetLocationMessage(); location != nil {
+		latitude, longitude := location.GetDegreesLatitude(), location.GetDegreesLongitude()
+		if hasViewOnceAttachment(message) || location.GetIsLive() ||
+			location.DegreesLatitude == nil || location.DegreesLongitude == nil || !validCoordinates(latitude, longitude) {
+			return false
+		}
+		result.Kind = "location"
+		result.Text = fmt.Sprintf("Localização\n%.6f, %.6f", latitude, longitude)
+		if name := strings.TrimSpace(location.GetName()); name != "" {
+			result.Text += "\n" + name
+		}
+		return true
+	}
+	attachment, kind, name := downloadInfo(message)
 	if kind == "" {
 		return false
 	}
-	media := &waE2E.Message{
-		StickerMessage:  message.GetStickerMessage(),
-		ImageMessage:    message.GetImageMessage(),
-		DocumentMessage: message.GetDocumentMessage(),
+	media := &waE2E.Message{}
+	switch content := attachment.(type) {
+	case *waE2E.StickerMessage:
+		media.StickerMessage = content
+	case *waE2E.ImageMessage:
+		media.ImageMessage = content
+	case *waE2E.DocumentMessage:
+		media.DocumentMessage = content
+	case *waE2E.AudioMessage:
+		media.AudioMessage = content
+	case *waE2E.VideoMessage:
+		media.VideoMessage = content
 	}
 	data, err := proto.Marshal(media)
 	if err != nil {
@@ -85,6 +196,19 @@ func describeAttachment(result *chatMessage, message *waE2E.Message) bool {
 		}
 	case "sticker":
 		result.Text = "Figurinha"
+	case "audio":
+		result.Text = "Áudio"
+		if message.GetAudioMessage().GetPTT() {
+			result.Text = "Mensagem de voz"
+		}
+	case "video", "gif":
+		result.Text = strings.TrimSpace(message.GetVideoMessage().GetCaption())
+		if result.Text == "" {
+			result.Text = "Vídeo"
+			if kind == "gif" {
+				result.Text = "GIF"
+			}
+		}
 	default:
 		result.Text = name
 	}
@@ -97,8 +221,8 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 	if err != nil || !isSupportedChat(jid) || jid.Device != 0 {
 		return C.CString("Destinatário inválido.")
 	}
-	_, _, account := historyAccount(C.GoString(path))
-	if account == nil {
+	store, owner, account := historyAccount(C.GoString(path))
+	if account == nil || store == nil || owner == "" {
 		return C.CString("Conecte a conta antes de enviar arquivos.")
 	}
 	account.Lock()
@@ -107,7 +231,25 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 	if client == nil || !client.IsLoggedIn() {
 		return C.CString("Conecte a conta antes de enviar arquivos.")
 	}
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	seconds, _, err := store.chatExpiry(ctx, owner, canonicalChat(ctx, client, jid).String())
+	if err != nil || seconds > 0 {
+		return C.CString("Apenas mensagens de texto estão disponíveis com prazo de expiração.")
+	}
 	filename := C.GoString(file)
+	kind := C.GoString(kindName)
+	viewOnce := kind == "image-once"
+	if viewOnce {
+		kind = "image"
+	}
+	if kind == "location" {
+		location := parseLocation(filename)
+		if location == nil {
+			return C.CString("Digite latitude e longitude válidas, separadas por vírgula.")
+		}
+		return sendAttachment(ctx, account, client, jid, &waE2E.Message{LocationMessage: location})
+	}
 	info, err := os.Stat(filename)
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > maxAttachmentBytes {
 		return C.CString("Escolha um arquivo de até 20 MB.")
@@ -117,7 +259,6 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 		return C.CString("Não foi possível ler o arquivo.")
 	}
 	var config image.Config
-	kind := C.GoString(kindName)
 	mediaType := whatsmeow.MediaDocument
 	mimeType := http.DetectContentType(data)
 	switch kind {
@@ -140,12 +281,21 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 		if detected := mime.TypeByExtension(filepath.Ext(filename)); detected != "" {
 			mimeType = detected
 		}
+	case "audio":
+		mimeType = outgoingAudioMIME(data)
+		if mimeType == "" {
+			return C.CString("Escolha um áudio M4A, MP3, AAC ou Ogg Opus.")
+		}
+		mediaType = whatsmeow.MediaAudio
+	case "video", "gif":
+		if mimeType != "video/mp4" {
+			return C.CString("Escolha um arquivo MP4.")
+		}
+		mediaType = whatsmeow.MediaVideo
 	default:
 		return C.CString("Tipo de anexo inválido.")
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
 	upload, err := client.Upload(ctx, data, mediaType)
 	if err != nil {
 		return C.CString("Não foi possível carregar o anexo para envio.")
@@ -171,7 +321,27 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 			FileLength: proto.Uint64(upload.FileLength), FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256,
 			MediaKey: upload.MediaKey, FileName: proto.String(name), Title: proto.String(name),
 		}
+	case "audio":
+		message.AudioMessage = &waE2E.AudioMessage{
+			URL: proto.String(upload.URL), DirectPath: proto.String(upload.DirectPath), Mimetype: proto.String(mimeType),
+			FileLength: proto.Uint64(upload.FileLength), FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256,
+			MediaKey: upload.MediaKey, PTT: proto.Bool(false),
+		}
+	case "video", "gif":
+		message.VideoMessage = &waE2E.VideoMessage{
+			URL: proto.String(upload.URL), DirectPath: proto.String(upload.DirectPath), Mimetype: proto.String(mimeType),
+			FileLength: proto.Uint64(upload.FileLength), FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256,
+			MediaKey: upload.MediaKey, GifPlayback: proto.Bool(kind == "gif"),
+		}
 	}
+	if viewOnce {
+		message.ImageMessage.ViewOnce = proto.Bool(true)
+		message = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: message}}
+	}
+	return sendAttachment(ctx, account, client, jid, message)
+}
+
+func sendAttachment(ctx context.Context, account *accountSession, client *whatsmeow.Client, jid types.JID, message *waE2E.Message) *C.char {
 	response, err := client.SendMessage(ctx, jid, message)
 	if err != nil {
 		return C.CString("Envio não confirmado. Confira no celular antes de tentar novamente.")

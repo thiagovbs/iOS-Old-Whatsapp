@@ -48,6 +48,7 @@ type accountSession struct {
 	history *historyStore
 	owner   string
 	path    string
+	typing  chatTypingState
 }
 
 var accounts sync.Map
@@ -123,15 +124,31 @@ func (account *accountSession) run(path string) {
 	client.AddEventHandler(func(event any) {
 		switch value := event.(type) {
 		case *events.Message:
+			if account.receiveChatExpiry(ctx, client, value) || account.applyMessageProtocol(ctx, client, value) {
+				return
+			}
 			if message, ok := convertMessage(ctx, client, value); ok {
 				message.Unread = !message.Outgoing && value.SourceWebMsg == nil
 				account.saveMessages(client, nil, []chatMessage{message})
 			}
+		case *events.Receipt:
+			account.handleReceipt(ctx, client, value)
+		case *events.ChatPresence:
+			account.handleChatPresence(ctx, client, value)
 		case *events.JoinedGroup:
 			account.saveGroupName(client, value.JID, value.Name)
 		case *events.GroupInfo:
 			if value.Name != nil {
 				account.saveGroupName(client, value.JID, value.Name.Name)
+			}
+			if value.Ephemeral != nil {
+				eventCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				seconds := value.Ephemeral.DisappearingTimer
+				if !value.Ephemeral.IsEphemeral {
+					seconds = 0
+				}
+				account.saveChatExpiry(eventCtx, client, value.JID, seconds, value.Timestamp.Unix())
+				cancel()
 			}
 		case *events.HistorySync:
 			account.importHistory(ctx, client, value)
@@ -173,13 +190,25 @@ func (account *accountSession) run(path string) {
 		return
 	}
 
+	expiryTicker := time.NewTicker(30 * time.Second)
+	defer expiryTicker.Stop()
 	for {
 		select {
+		case <-expiryTicker.C:
+			account.Lock()
+			owner := account.owner
+			account.Unlock()
+			if owner != "" {
+				expiryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				_ = history.purgeExpired(expiryCtx, owner)
+				cancel()
+			}
 		case <-connected:
 			linked = true
 			codes = nil
 			timer.Stop()
 			account.setStatus("connected", "")
+			go account.enableChatPresence(ctx, client)
 			if !groupsLoaded {
 				groupsLoaded = true
 				go account.loadGroups(ctx, client)
@@ -191,6 +220,9 @@ func (account *accountSession) run(path string) {
 				}
 			}
 		case <-disconnected:
+			account.Lock()
+			account.typing = nil
+			account.Unlock()
 			if linked {
 				account.setStatus("reconnecting", "")
 			}

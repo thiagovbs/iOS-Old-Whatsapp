@@ -41,7 +41,7 @@ ON CONFLICT(owner, chat) DO UPDATE SET
 		if err != nil {
 			return err
 		}
-		for _, table := range []string{"unread_messages", "message_senders", "message_search", "texts", "chats"} {
+		for _, table := range []string{"unread_messages", "message_senders", "message_search", "chat_options", "message_actions", "message_receipts", "message_expiry", "texts", "chats"} {
 			if _, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE owner = ? AND chat = ?", owner, chat); err != nil {
 				return err
 			}

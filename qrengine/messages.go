@@ -10,25 +10,33 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	"google.golang.org/protobuf/proto"
 )
 
 type chatMessage struct {
-	ID       types.MessageID `json:"id"`
-	Remote   string          `json:"-"`
-	Chat     string          `json:"chat"`
-	Peer     string          `json:"peer"`
-	Text     string          `json:"text"`
-	Time     int64           `json:"time"`
-	Outgoing bool            `json:"outgoing"`
-	Kind     string          `json:"kind,omitempty"`
-	Filename string          `json:"filename,omitempty"`
-	Media    []byte          `json:"-"`
-	Sender   string          `json:"sender,omitempty"`
-	Unread   bool            `json:"-"`
+	ExpiresAt int64           `json:"-"`
+	ID        types.MessageID `json:"id"`
+	Remote    string          `json:"-"`
+	Chat      string          `json:"chat"`
+	Peer      string          `json:"peer"`
+	Text      string          `json:"text"`
+	Time      int64           `json:"time"`
+	Outgoing  bool            `json:"outgoing"`
+	Kind      string          `json:"kind,omitempty"`
+	Filename  string          `json:"filename,omitempty"`
+	Media     []byte          `json:"-"`
+	Sender    string          `json:"sender,omitempty"`
+	Unread    bool            `json:"-"`
+	Delivery  int             `json:"delivery,omitempty"`
+	SenderJID string          `json:"-"`
+	Starred   bool            `json:"starred,omitempty"`
+	Pinned    bool            `json:"pinned,omitempty"`
+	Reaction  string          `json:"reaction,omitempty"`
+	Revoked   bool            `json:"revoked,omitempty"`
+	Quoted    string          `json:"quoted,omitempty"`
+	QuoteID   string          `json:"-"`
+	Edited    bool            `json:"edited,omitempty"`
 }
 
 func recipientNumber(input string) string {
@@ -68,6 +76,10 @@ func (account *accountSession) saveMessages(client *whatsmeow.Client, previews [
 		}
 		account.Unlock()
 	} else if latest != nil {
+		var muted bool
+		if err := store.db.QueryRowContext(ctx, "SELECT COALESCE((SELECT muted OR locked FROM chat_options WHERE owner = ? AND chat = ?), 0)", owner, latest.Chat).Scan(&muted); err != nil || muted {
+			return
+		}
 		if latest.Sender != "" {
 			_ = store.db.QueryRowContext(ctx, "SELECT peer FROM chats WHERE owner = ? AND chat = ?", owner, latest.Chat).
 				Scan(&latest.Peer)
@@ -110,7 +122,7 @@ func chatLabel(chat types.JID, name string) string {
 
 func convertMessage(ctx context.Context, client *whatsmeow.Client, event *events.Message) (chatMessage, bool) {
 	source := event.Info.MessageSource
-	if event.IsViewOnce || event.IsEphemeral || event.IsEdit ||
+	if event.Message == nil || event.IsViewOnce || event.IsEdit || hasViewOnceAttachment(event.Message) ||
 		!isSupportedChat(source.Chat) || event.Info.ID == "" || event.Info.Timestamp.Unix() <= 0 {
 		return chatMessage{}, false
 	}
@@ -138,7 +150,19 @@ func convertMessage(ctx context.Context, client *whatsmeow.Client, event *events
 		chat = alt.ToNonAD()
 	}
 	result := chatMessage{ID: event.Info.ID, Remote: source.Chat.ToNonAD().String(), Chat: chat.String(),
-		Peer: chatLabel(chat, peer), Text: text, Time: event.Info.Timestamp.Unix(), Outgoing: source.IsFromMe, Sender: sender}
+		Peer: chatLabel(chat, peer), Text: text, Time: event.Info.Timestamp.Unix(), Outgoing: source.IsFromMe, Sender: sender,
+		SenderJID: source.Sender.ToNonAD().String(),
+		QuoteID:   event.Message.GetExtendedTextMessage().GetContextInfo().GetStanzaID()}
+	expiration := messageExpiration(event.Message)
+	if event.IsEphemeral || expiration != 0 {
+		if expiration == 0 || text == "" {
+			return chatMessage{}, false
+		}
+		result.ExpiresAt = result.Time + int64(expiration)
+		if result.ExpiresAt <= time.Now().Unix() {
+			return chatMessage{}, false
+		}
+	}
 	if result.Text == "" {
 		ok := describeAttachment(&result, event.Message)
 		return result, ok
@@ -173,14 +197,20 @@ func SendLinkText(path, recipient, body *C.char) *C.char {
 	account.Lock()
 	client := account.client
 	ctx := account.context
+	store, owner := account.history, account.owner
 	account.Unlock()
-	if client == nil || !client.IsLoggedIn() {
+	if client == nil || !client.IsLoggedIn() || store == nil || owner == "" {
 		return C.CString("Aguarde a conexão com o WhatsApp.")
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	response, err := client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(text)})
+	chat := canonicalChat(ctx, client, jid)
+	seconds, changedAt, err := store.chatExpiry(ctx, owner, chat.String())
+	if err != nil {
+		return C.CString("Não foi possível consultar o prazo desta conversa.")
+	}
+	response, err := client.SendMessage(ctx, jid, timedText(text, seconds, changedAt))
 	if err != nil {
 		return C.CString("Envio não confirmado. Confira no celular antes de tentar novamente.")
 	}
@@ -188,8 +218,11 @@ func SendLinkText(path, recipient, body *C.char) *C.char {
 	if !isSupportedChat(remote) {
 		remote = jid
 	}
-	chat := canonicalChat(ctx, client, jid)
+	var expiresAt int64
+	if seconds != 0 {
+		expiresAt = response.Timestamp.Unix() + int64(seconds)
+	}
 	account.saveMessages(client, nil, []chatMessage{{ID: response.ID, Remote: remote.ToNonAD().String(),
-		Chat: chat.String(), Peer: chatLabel(chat, ""), Text: text, Time: response.Timestamp.Unix(), Outgoing: true}})
+		Chat: chat.String(), Peer: chatLabel(chat, ""), Text: text, Time: response.Timestamp.Unix(), Outgoing: true, ExpiresAt: expiresAt}})
 	return nil
 }
