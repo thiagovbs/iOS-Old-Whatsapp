@@ -86,6 +86,97 @@ static UIImage *MenuIcon(NSUInteger index) {
     return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+@interface RetroSearchController : UITableViewController <UISearchBarDelegate>
+@property (nonatomic, copy) NSString *accountPath;
+@property (nonatomic, copy) NSString *chat;
+@property (nonatomic, copy) void (^openMatch)(NSDictionary *);
+@property (nonatomic, strong) UISearchBar *search;
+@property (nonatomic, copy) NSArray<NSDictionary *> *matches;
+@property (nonatomic) NSUInteger searchGeneration;
+@end
+
+@implementation RetroSearchController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = self.chat.length ? @"Buscar na conversa" : @"Buscar mensagens";
+    self.search = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, 320, 49)];
+    self.search.delegate = self;
+    self.search.placeholder = @"Buscar mensagens";
+    self.search.searchBarStyle = UISearchBarStyleMinimal;
+    self.tableView.tableHeaderView = self.search;
+    self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.tableView.rowHeight = 64;
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self.search becomeFirstResponder];
+}
+
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar { [searchBar resignFirstResponder]; }
+
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)text {
+    NSUInteger generation = ++self.searchGeneration;
+    NSString *query = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!query.length) {
+        self.matches = @[];
+        self.tableView.backgroundView = nil;
+        [self.tableView reloadData];
+        return;
+    }
+    NSString *path = self.accountPath;
+    NSString *chat = self.chat ?: @"";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 220 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (generation != self.searchGeneration) return;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSArray *matches = DecodeJSON(SearchLinkMessages((char *)path.fileSystemRepresentation,
+                (char *)chat.UTF8String, (char *)query.UTF8String));
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (generation != self.searchGeneration) return;
+                self.matches = matches ?: @[];
+                UILabel *empty = [[UILabel alloc] init];
+                empty.text = matches ? @"Nenhuma mensagem encontrada." : @"Não foi possível carregar a busca.";
+                empty.textAlignment = NSTextAlignmentCenter;
+                empty.textColor = Color(0x52615E);
+                self.tableView.backgroundView = self.matches.count ? nil : empty;
+                [self.tableView reloadData];
+            });
+        });
+    });
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return self.matches.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"match"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"match"];
+    NSDictionary *item = self.matches[indexPath.row];
+    NSDate *date = [NSDate dateWithTimeIntervalSince1970:[item[@"time"] doubleValue]];
+    NSString *when = [NSDateFormatter localizedStringFromDate:date dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle];
+    cell.textLabel.text = [NSString stringWithFormat:@"%@ · %@", item[@"peer"], when];
+    NSString *body = item[@"text"];
+    NSMutableAttributedString *highlight = [[NSMutableAttributedString alloc] initWithString:body];
+    for (NSString *word in [self.search.text componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+        if (!word.length) continue;
+        NSRange range = [body rangeOfString:word options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch];
+        if (range.location != NSNotFound) [highlight addAttribute:NSForegroundColorAttributeName value:Color(0x075E54) range:range];
+    }
+    cell.detailTextLabel.attributedText = highlight;
+    cell.detailTextLabel.numberOfLines = 2;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    [self.search resignFirstResponder];
+    if (self.openMatch) self.openMatch(self.matches[indexPath.row]);
+}
+@end
+
 @interface RetroChatController : UIViewController <UITableViewDataSource, UITableViewDelegate,
     UIDocumentPickerDelegate, QLPreviewControllerDataSource, QLPreviewControllerDelegate>
 @property (nonatomic, copy) NSString *accountPath;
@@ -105,6 +196,9 @@ static UIImage *MenuIcon(NSUInteger index) {
 @property (nonatomic, copy) NSString *attachmentKind;
 @property (nonatomic, strong) NSURL *previewURL;
 @property (nonatomic) BOOL downloading;
+@property (nonatomic, copy) NSString *lastReadID;
+@property (nonatomic, copy) NSString *historyAnchor;
+@property (nonatomic, strong) UIBarButtonItem *olderButton;
 @end
 
 @implementation RetroChatController
@@ -112,8 +206,12 @@ static UIImage *MenuIcon(NSUInteger index) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.historyLimit = 60;
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Mais antigas"
+    self.olderButton = [[UIBarButtonItem alloc] initWithTitle:@"Mais antigas"
         style:UIBarButtonItemStylePlain target:self action:@selector(loadOlder)];
+    UIBarButtonItem *search = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemSearch
+        target:self action:@selector(searchConversation)];
+    search.accessibilityLabel = @"Buscar na conversa";
+    self.navigationItem.rightBarButtonItems = @[search, self.olderButton];
     self.view.backgroundColor = Color(0xECE5DD);
     self.table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.table.translatesAutoresizingMaskIntoConstraints = NO;
@@ -197,21 +295,41 @@ static UIImage *MenuIcon(NSUInteger index) {
     BOOL connected = [snapshot[@"state"] isEqualToString:@"connected"];
     self.send.enabled = !self.sending && connected;
     self.attach.enabled = !self.sending && connected;
-    self.navigationItem.rightBarButtonItem.enabled = self.historyLimit < 1000 &&
+    self.olderButton.title = self.historyAnchor.length ? @"Recentes" : @"Mais antigas";
+    self.olderButton.enabled = self.historyAnchor.length || (self.historyLimit < 1000 &&
         (self.moreLocal || (connected && self.messages.count > 0 &&
-                            (!self.lastHistoryRequest || [self.lastHistoryRequest timeIntervalSinceNow] < -20)));
+                            (!self.lastHistoryRequest || [self.lastHistoryRequest timeIntervalSinceNow] < -20))));
     if (self.readingHistory) return;
     self.readingHistory = YES;
     NSString *path = self.accountPath;
     NSString *chat = self.chat;
+    NSString *anchor = self.historyAnchor ?: @"";
     int limit = self.historyLimit;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSDictionary *history = DecodeJSON(ReadLinkHistory((char *)path.fileSystemRepresentation, (char *)chat.UTF8String, limit));
+        NSDictionary *history;
+        if (anchor.length) {
+            NSArray *context = DecodeJSON(ReadLinkHistoryAround((char *)path.fileSystemRepresentation,
+                (char *)chat.UTF8String, (char *)anchor.UTF8String));
+            history = context ? @{@"messages": context, @"more": @NO} : nil;
+        } else {
+            history = DecodeJSON(ReadLinkHistory((char *)path.fileSystemRepresentation, (char *)chat.UTF8String, limit));
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.readingHistory = NO;
-            if (!history || limit != self.historyLimit) return;
+            if (!history || limit != self.historyLimit || ![anchor isEqualToString:self.historyAnchor ?: @""]) return;
             self.moreLocal = [history[@"more"] boolValue];
             NSArray *loaded = history[@"messages"];
+            NSDictionary *last = loaded.lastObject;
+            NSString *messageID = last[@"id"];
+            if (messageID.length && ![self.lastReadID isEqualToString:messageID] &&
+                self.view.window && !self.presentedViewController &&
+                [UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+                self.lastReadID = messageID;
+                long long until = [last[@"time"] longLongValue];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    MarkLinkChatRead((char *)path.fileSystemRepresentation, (char *)chat.UTF8String, until);
+                });
+            }
             if ([self.messages isEqualToArray:loaded]) return;
             NSIndexPath *visible = self.table.indexPathsForVisibleRows.firstObject;
             NSDictionary *previous = self.messages.count ? self.messages.firstObject : nil;
@@ -219,6 +337,14 @@ static UIImage *MenuIcon(NSUInteger index) {
             self.messages = loaded;
             [self.table reloadData];
             if (!loaded.count) return;
+            if (anchor.length) {
+                NSUInteger hit = [loaded indexOfObjectPassingTest:^BOOL(NSDictionary *item, NSUInteger index, BOOL *stop) {
+                    return [item[@"id"] isEqualToString:anchor];
+                }];
+                if (hit != NSNotFound) [self.table scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:hit inSection:0]
+                    atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
+                return;
+            }
             BOOL prepended = added != NSNotFound && added > 0 && visible;
             NSUInteger target = prepended ? MIN(visible.row + added, loaded.count - 1) : loaded.count - 1;
             [self.table scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:target inSection:0]
@@ -352,13 +478,19 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 
 - (void)loadOlder {
+    if (self.historyAnchor.length) {
+        self.historyAnchor = nil;
+        self.historyLimit = 60;
+        [self refresh];
+        return;
+    }
     self.historyLimit = MIN(1000, self.historyLimit + 50);
     if (self.moreLocal) {
         [self refresh];
         return;
     }
     self.lastHistoryRequest = [NSDate date];
-    self.navigationItem.rightBarButtonItem.enabled = NO;
+    self.olderButton.enabled = NO;
     self.navigationItem.prompt = @"Solicitando histórico ao celular…";
     NSString *path = self.accountPath;
     NSString *chat = self.chat;
@@ -374,6 +506,19 @@ static UIImage *MenuIcon(NSUInteger index) {
             [self refresh];
         });
     });
+}
+
+- (void)searchConversation {
+    RetroSearchController *controller = [[RetroSearchController alloc] initWithStyle:UITableViewStylePlain];
+    controller.accountPath = self.accountPath;
+    controller.chat = self.chat;
+    __weak typeof(self) weakSelf = self;
+    controller.openMatch = ^(NSDictionary *result) {
+        RetroChatController *chat = weakSelf;
+        chat.historyAnchor = result[@"id"];
+        [chat.navigationController popViewControllerAnimated:YES];
+    };
+    [self.navigationController pushViewController:controller animated:YES];
 }
 
 - (void)sendMessage {
@@ -416,12 +561,17 @@ static UIImage *MenuIcon(NSUInteger index) {
     body.text = attachment ? [entry[@"text"] stringByAppendingString:@"\nToque para abrir"] : entry[@"text"];
     body.numberOfLines = 0;
     body.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    UILabel *sender = [[UILabel alloc] init];
+    sender.text = entry[@"sender"];
+    sender.hidden = outgoing || sender.text.length == 0;
+    sender.textColor = Color(0x075E54);
+    sender.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UILabel *time = [[UILabel alloc] init];
     time.text = MessageTime(entry[@"time"]);
     time.textColor = Color(0x52615E);
     time.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
     time.textAlignment = NSTextAlignmentRight;
-    UIStackView *tile = [[UIStackView alloc] initWithArrangedSubviews:@[body, time]];
+    UIStackView *tile = [[UIStackView alloc] initWithArrangedSubviews:@[sender, body, time]];
     tile.axis = UILayoutConstraintAxisVertical;
     tile.spacing = 3;
     tile.layoutMarginsRelativeArrangement = YES;
@@ -431,6 +581,10 @@ static UIImage *MenuIcon(NSUInteger index) {
     bubble.translatesAutoresizingMaskIntoConstraints = NO;
     bubble.backgroundColor = outgoing ? Color(0xDCF8C6) : [UIColor whiteColor];
     bubble.layer.cornerRadius = 11;
+    if ([entry[@"id"] isEqualToString:self.historyAnchor]) {
+        bubble.layer.borderColor = Color(0x128C7E).CGColor;
+        bubble.layer.borderWidth = 1.5;
+    }
     [cell.contentView addSubview:bubble];
     [bubble addSubview:tile];
     [NSLayoutConstraint activateConstraints:@[
@@ -448,7 +602,7 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 @end
 
-@interface RetroHomeController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@interface RetroHomeController : UIViewController <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
 @property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) UILabel *hint;
 @property (nonatomic, strong) UILabel *linkStatus;
@@ -465,6 +619,10 @@ static UIImage *MenuIcon(NSUInteger index) {
 @property (nonatomic) BOOL showingAccounts;
 @property (nonatomic, copy) NSArray<NSDictionary *> *storedChats;
 @property (nonatomic) BOOL readingChats;
+@property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *accountUnread;
+@property (nonatomic) BOOL readingAccountUnread;
+@property (nonatomic, strong) UISearchBar *searchEntry;
+- (void)openNotice:(NSDictionary *)notice;
 @end
 
 @implementation RetroHomeController
@@ -498,6 +656,10 @@ static UIImage *MenuIcon(NSUInteger index) {
     self.table.dataSource = self;
     self.table.delegate = self;
     [self.view addSubview:self.table];
+    self.searchEntry = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, 320, 48)];
+    self.searchEntry.searchBarStyle = UISearchBarStyleMinimal;
+    self.searchEntry.placeholder = @"Buscar mensagens";
+    self.searchEntry.delegate = self;
     self.hint = [[UILabel alloc] init];
     self.hint.text = @"Aguardando histórico do celular. Toque em Nova para iniciar uma conversa.";
     self.hint.textColor = Color(0x52615E);
@@ -650,14 +812,18 @@ static UIImage *MenuIcon(NSUInteger index) {
     }
     NSMutableArray *rows = [NSMutableArray array];
     if (self.showingAccounts) {
+        if (self.table.tableHeaderView) self.table.tableHeaderView = nil;
         self.title = @"Contas";
+        [self requestAccountUnread];
         for (NSDictionary *entry in self.accounts) {
             NSString *path = [self pathForAccount:entry[@"id"]];
             NSString *status = path ? ConnectionText(Snapshot(path)[@"state"]) : @"Armazenamento indisponível";
-            [rows addObject:@{@"id": entry[@"id"], @"title": entry[@"name"], @"subtitle": status}];
+            [rows addObject:@{@"id": entry[@"id"], @"title": entry[@"name"], @"subtitle": status,
+                              @"unread": self.accountUnread[entry[@"id"]] ?: @0}];
         }
         [rows addObject:@{@"title": @"Adicionar conta", @"subtitle": @"Vincular pelo QR"}];
     } else {
+        if (!self.table.tableHeaderView) self.table.tableHeaderView = self.searchEntry;
         self.title = @"Conversas";
         for (NSDictionary *entry in self.accounts) {
             if ([entry[@"id"] isEqualToString:self.activeID]) {
@@ -668,8 +834,10 @@ static UIImage *MenuIcon(NSUInteger index) {
         [self requestChatPreviews];
         for (NSDictionary *message in self.storedChats) {
             NSString *subtitle = [message[@"text"] length] ? message[@"text"] : @"Abra para ver a conversa";
+            BOOL group = [message[@"chat"] hasSuffix:@"@g.us"];
             [rows addObject:@{@"chat": message[@"chat"], @"title": message[@"peer"],
-                              @"subtitle": subtitle, @"time": MessageTime(message[@"time"])}];
+                              @"subtitle": group ? [@"Grupo · " stringByAppendingString:subtitle] : subtitle,
+                              @"time": MessageTime(message[@"time"]), @"unread": message[@"unread"] ?: @0}];
         }
     }
     BOOL needsLink = !self.showingAccounts && rows.count == 0 && ![state isEqualToString:@"connected"];
@@ -719,6 +887,23 @@ static UIImage *MenuIcon(NSUInteger index) {
     });
 }
 
+- (void)requestAccountUnread {
+    if (self.readingAccountUnread) return;
+    self.readingAccountUnread = YES;
+    for (NSDictionary *entry in self.accounts) [self pathForAccount:entry[@"id"]];
+    NSDictionary<NSString *, NSString *> *paths = [self.paths copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+        for (NSString *accountID in paths) {
+            counts[accountID] = @(ReadLinkUnread((char *)paths[accountID].fileSystemRepresentation));
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.readingAccountUnread = NO;
+            self.accountUnread = counts;
+        });
+    });
+}
+
 - (void)newChat {
     if (!self.activePath) return;
     UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Nova conversa"
@@ -759,6 +944,37 @@ static UIImage *MenuIcon(NSUInteger index) {
     [self.navigationController pushViewController:controller animated:YES];
 }
 
+- (void)searchAllChats {
+    if (!self.activePath) return;
+    RetroSearchController *search = [[RetroSearchController alloc] initWithStyle:UITableViewStylePlain];
+    search.accountPath = self.activePath;
+    NSString *path = self.activePath;
+    __weak typeof(self) weakSelf = self;
+    search.openMatch = ^(NSDictionary *result) {
+        UINavigationController *navigation = weakSelf.navigationController;
+        RetroChatController *chat = [[RetroChatController alloc] init];
+        chat.accountPath = path;
+        chat.chat = result[@"chat"];
+        chat.title = result[@"peer"];
+        chat.historyAnchor = result[@"id"];
+        RetroHomeController *home = weakSelf;
+        if (navigation && home) [navigation setViewControllers:@[home, chat] animated:YES];
+    };
+    [self.navigationController pushViewController:search animated:YES];
+}
+
+- (BOOL)searchBarShouldBeginEditing:(UISearchBar *)searchBar {
+    [self searchAllChats];
+    return NO;
+}
+
+- (void)openNotice:(NSDictionary *)notice {
+    NSString *account = [self.paths allKeysForObject:notice[@"path"]].firstObject;
+    if (!account || ![notice[@"chat"] length]) return;
+    if (![account isEqualToString:self.activeID]) [self openAccount:account];
+    [self openChat:notice[@"chat"] title:notice[@"peer"]];
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.rows.count; }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -769,8 +985,22 @@ static UIImage *MenuIcon(NSUInteger index) {
     NSString *time = row[@"time"];
     cell.detailTextLabel.text = time.length ? [NSString stringWithFormat:@"%@  ·  %@", time, row[@"subtitle"]] : row[@"subtitle"];
     cell.detailTextLabel.textColor = Color(0x52615E);
+    NSInteger unread = [row[@"unread"] integerValue];
+    cell.accessoryView = nil;
     cell.accessoryType = self.showingAccounts && [row[@"id"] isEqualToString:self.activeID]
         ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryDisclosureIndicator;
+    if (unread > 0) {
+        UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 29, 24)];
+        badge.text = unread > 99 ? @"99+" : [NSString stringWithFormat:@"%ld", (long)unread];
+        badge.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+        badge.textColor = [UIColor whiteColor];
+        badge.backgroundColor = Color(0x075E54);
+        badge.textAlignment = NSTextAlignmentCenter;
+        badge.layer.cornerRadius = 12;
+        badge.layer.masksToBounds = YES;
+        badge.accessibilityLabel = [NSString stringWithFormat:@"%ld não lidas", (long)unread];
+        cell.accessoryView = badge;
+    }
     return cell;
 }
 
@@ -786,9 +1016,84 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 @end
 
+@interface RetroNavigationController : UINavigationController
+@property (nonatomic, strong) NSTimer *noticeTimer;
+@property (nonatomic, strong) UIButton *noticeButton;
+@property (nonatomic, copy) NSDictionary *currentNotice;
+@property (nonatomic) unsigned long long lastSequence;
+@end
+
+@implementation RetroNavigationController
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!self.noticeTimer) {
+        self.noticeTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self
+            selector:@selector(pollNotices) userInfo:nil repeats:YES];
+    }
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    [self.noticeTimer invalidate];
+    self.noticeTimer = nil;
+    [self.noticeButton removeFromSuperview];
+    self.noticeButton = nil;
+}
+
+- (void)pollNotices {
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    NSDictionary *notice = DecodeJSON(ReadLatestLinkNotice());
+    unsigned long long sequence = [notice[@"sequence"] unsignedLongLongValue];
+    if (sequence <= self.lastSequence) return;
+    self.lastSequence = sequence;
+    if ([self.topViewController isKindOfClass:[RetroChatController class]]) {
+        RetroChatController *chat = (RetroChatController *)self.topViewController;
+        if ([chat.chat isEqualToString:notice[@"chat"]] && [chat.accountPath isEqualToString:notice[@"path"]]) return;
+    }
+    [self.noticeButton removeFromSuperview];
+    self.currentNotice = notice;
+    UIButton *banner = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.noticeButton = banner;
+    banner.translatesAutoresizingMaskIntoConstraints = NO;
+    banner.backgroundColor = Color(0x075E54);
+    banner.layer.cornerRadius = 13;
+    banner.tintColor = UIColor.whiteColor;
+    banner.titleLabel.numberOfLines = 2;
+    banner.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    banner.titleLabel.textAlignment = NSTextAlignmentLeft;
+    banner.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    banner.contentEdgeInsets = UIEdgeInsetsMake(8, 14, 8, 14);
+    [banner setTitle:[NSString stringWithFormat:@"%@\n%@", notice[@"peer"], notice[@"text"]] forState:UIControlStateNormal];
+    [banner addTarget:self action:@selector(openCurrentNotice) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:banner];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [banner.topAnchor constraintEqualToAnchor:safe.topAnchor constant:5],
+        [banner.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:10],
+        [banner.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10],
+        [banner.heightAnchor constraintGreaterThanOrEqualToConstant:54]
+    ]];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (self.noticeButton == banner) {
+            [banner removeFromSuperview];
+            self.noticeButton = nil;
+        }
+    });
+}
+
+- (void)openCurrentNotice {
+    [self.noticeButton removeFromSuperview];
+    self.noticeButton = nil;
+    RetroHomeController *home = (RetroHomeController *)self.viewControllers.firstObject;
+    [self popToRootViewControllerAnimated:NO];
+    [home openNotice:self.currentNotice];
+}
+@end
+
 UIViewController *CreateLinkViewController(void) {
     RetroHomeController *home = [[RetroHomeController alloc] init];
-    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:home];
+    UINavigationController *navigation = [[RetroNavigationController alloc] initWithRootViewController:home];
     navigation.navigationBar.barStyle = UIBarStyleBlack;
     navigation.navigationBar.barTintColor = Color(0x075E54);
     navigation.navigationBar.tintColor = [UIColor whiteColor];

@@ -10,14 +10,16 @@ O RetroZap dá uma nova função a um iPod que já ficou para trás nas atualiza
 
 ## O que você pode fazer
 
-- **Conversar pelo iPod.** Abra uma conversa, envie texto e receba respostas da sua conta vinculada.
+- **Conversar pelo iPod.** Abra uma conversa individual ou um grupo, envie texto e receba respostas da sua conta vinculada. Nas conversas em grupo, cada mensagem identifica quem a enviou.
 - **Retomar conversas existentes.** O RetroZap importa o histórico que o celular disponibilizar e guarda uma cópia local por conta. Dentro de uma conversa, **Mais antigas** mostra o que já está salvo ou pede mais mensagens ao celular.
 - **Trocar anexos.** Use o seletor de Arquivos para enviar imagens JPG e PNG, documentos e figurinhas WebP estáticas. Toque em um anexo recebido para baixá-lo e abrir a prévia quando o formato for compatível.
 - **Alternar entre contas.** O menu flutuante leva a **Conversas**, **Nova** e **Contas**. Cada conta tem sua própria sessão e histórico, e as outras contas continuam conectadas enquanto o app está aberto.
+- **Acompanhar novas mensagens.** Avisos dentro do RetroZap levam à conversa certa, inclusive quando a mensagem chega em outra conta. Os contadores mostram o que ainda está por ler.
+- **Encontrar uma mensagem.** Busque pelo texto na lista de conversas ou dentro de uma conversa. Toque no resultado para abrir a mensagem no contexto em que ela chegou.
 
 ## Para qual aparelho?
 
-O projeto foi criado para o **iPod touch de 6ª geração com iOS 12.5.8 e jailbreak**. A vinculação e a troca de mensagens de texto já funcionaram nesse aparelho. Histórico e anexos são recursos novos e ainda precisam de validação nele. O histórico disponível depende do celular e da conta. Esta versão trabalha com conversas individuais e não oferece chamadas, grupos ou notificações em segundo plano.
+O projeto foi criado para o **iPod touch de 6ª geração com iOS 12.5.8 e jailbreak**. A vinculação e a troca de mensagens individuais de texto já funcionaram nesse aparelho. Histórico, anexos, grupos e avisos dentro do app ainda precisam de validação nele. O histórico disponível depende do celular e da conta.
 
 RetroZap é um projeto independente e não tem vínculo com WhatsApp ou Meta.
 

@@ -68,8 +68,8 @@ func describeAttachment(result *chatMessage, message *waE2E.Message) bool {
 		return false
 	}
 	media := &waE2E.Message{
-		StickerMessage: message.GetStickerMessage(),
-		ImageMessage:   message.GetImageMessage(),
+		StickerMessage:  message.GetStickerMessage(),
+		ImageMessage:    message.GetImageMessage(),
 		DocumentMessage: message.GetDocumentMessage(),
 	}
 	data, err := proto.Marshal(media)
@@ -94,7 +94,7 @@ func describeAttachment(result *chatMessage, message *waE2E.Message) bool {
 //export SendLinkAttachment
 func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 	jid, err := types.ParseJID(C.GoString(recipient))
-	if err != nil || !isDirectChat(jid) || jid.Device != 0 {
+	if err != nil || !isSupportedChat(jid) || jid.Device != 0 {
 		return C.CString("Destinatário inválido.")
 	}
 	_, _, account := historyAccount(C.GoString(path))
@@ -177,7 +177,7 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 		return C.CString("Envio não confirmado. Confira no celular antes de tentar novamente.")
 	}
 	remote := response.Chat
-	if !isDirectChat(remote) {
+	if !isSupportedChat(remote) {
 		remote = jid
 	}
 	chat := canonicalChat(ctx, client, jid)

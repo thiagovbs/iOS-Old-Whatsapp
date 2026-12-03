@@ -47,6 +47,7 @@ type accountSession struct {
 	context context.Context
 	history *historyStore
 	owner   string
+	path    string
 }
 
 var accounts sync.Map
@@ -99,6 +100,7 @@ func (account *accountSession) run(path string) {
 	defer client.Disconnect()
 	account.Lock()
 	account.history = history
+	account.path = path
 	account.owner = ""
 	if device.ID != nil {
 		account.owner = device.ID.String()
@@ -122,7 +124,14 @@ func (account *accountSession) run(path string) {
 		switch value := event.(type) {
 		case *events.Message:
 			if message, ok := convertMessage(ctx, client, value); ok {
+				message.Unread = !message.Outgoing && value.SourceWebMsg == nil
 				account.saveMessages(client, nil, []chatMessage{message})
+			}
+		case *events.JoinedGroup:
+			account.saveGroupName(client, value.JID, value.Name)
+		case *events.GroupInfo:
+			if value.Name != nil {
+				account.saveGroupName(client, value.JID, value.Name.Name)
 			}
 		case *events.HistorySync:
 			account.importHistory(ctx, client, value)
@@ -158,6 +167,7 @@ func (account *accountSession) run(path string) {
 	})
 
 	linked := device.ID != nil
+	groupsLoaded := false
 	if err := client.ConnectContext(ctx); err != nil {
 		account.setStatus("connection_error", "")
 		return
@@ -170,6 +180,16 @@ func (account *accountSession) run(path string) {
 			codes = nil
 			timer.Stop()
 			account.setStatus("connected", "")
+			if !groupsLoaded {
+				groupsLoaded = true
+				go account.loadGroups(ctx, client)
+				account.Lock()
+				owner := account.owner
+				account.Unlock()
+				if owner != "" {
+					go history.indexExisting(ctx, owner)
+				}
+			}
 		case <-disconnected:
 			if linked {
 				account.setStatus("reconnecting", "")

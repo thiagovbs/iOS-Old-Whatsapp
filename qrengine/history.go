@@ -21,10 +21,12 @@ import (
 type historyStore struct{ db *sql.DB }
 
 type chatPreview struct {
-	Chat string `json:"chat"`
-	Peer string `json:"peer"`
-	Text string `json:"text"`
-	Time int64  `json:"time"`
+	Chat          string `json:"chat"`
+	Peer          string `json:"peer"`
+	Text          string `json:"text"`
+	Time          int64  `json:"time"`
+	Unread        int    `json:"unread"`
+	Authoritative bool   `json:"-"`
 }
 
 func openHistory(ctx context.Context, sessionPath string) (*historyStore, error) {
@@ -48,6 +50,18 @@ CREATE TABLE IF NOT EXISTS texts (
 	PRIMARY KEY(owner, chat, id)
 );
 CREATE INDEX IF NOT EXISTS texts_recent ON texts(owner, chat, sent_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS message_senders (
+	owner TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL,
+	PRIMARY KEY(owner, chat, id)
+);
+CREATE TABLE IF NOT EXISTS unread_messages (
+	owner TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, sent_at INTEGER NOT NULL,
+	PRIMARY KEY(owner, chat, id)
+);
+CREATE TABLE IF NOT EXISTS message_search (
+	owner TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
+	PRIMARY KEY(owner, chat, id)
+);
 `)
 	if err != nil {
 		db.Close()
@@ -56,45 +70,80 @@ CREATE INDEX IF NOT EXISTS texts_recent ON texts(owner, chat, sent_at DESC, id D
 	return &historyStore{db: db}, nil
 }
 
-func (store *historyStore) save(ctx context.Context, owner string, previews []chatPreview, messages []chatMessage) error {
+func (store *historyStore) save(ctx context.Context, owner string, previews []chatPreview, messages []chatMessage) (*chatMessage, error) {
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	update, err := tx.PrepareContext(ctx, `
 INSERT INTO chats(owner, chat, peer, last_time) VALUES(?,?,?,?)
 ON CONFLICT(owner, chat) DO UPDATE SET
-	peer = CASE WHEN excluded.peer = 'Contato' OR
-		(excluded.last_time < chats.last_time AND chats.peer != 'Contato')
+	peer = CASE WHEN ? THEN excluded.peer
+		WHEN excluded.peer IN ('Contato', 'Grupo') OR
+		(excluded.last_time < chats.last_time AND chats.peer NOT IN ('Contato', 'Grupo'))
 		THEN chats.peer ELSE excluded.peer END,
 	last_time = MAX(chats.last_time, excluded.last_time)`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer update.Close()
 	insert, err := tx.PrepareContext(ctx, `
 INSERT INTO texts(owner, chat, id, remote, body, sent_at, outgoing, kind, filename, media) VALUES(?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(owner, chat, id) DO NOTHING`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer insert.Close()
+	index, err := tx.PrepareContext(ctx, insertSearchText)
+	if err != nil {
+		return nil, err
+	}
+	defer index.Close()
 	for _, chat := range previews {
-		if _, err := update.ExecContext(ctx, owner, chat.Chat, chat.Peer, chat.Time); err != nil {
-			return err
+		if _, err := update.ExecContext(ctx, owner, chat.Chat, chat.Peer, chat.Time, chat.Authoritative); err != nil {
+			return nil, err
 		}
 	}
-	for _, message := range messages {
-		if _, err := update.ExecContext(ctx, owner, message.Chat, message.Peer, message.Time); err != nil {
-			return err
+	var latest *chatMessage
+	for i := range messages {
+		message := &messages[i]
+		if _, err := update.ExecContext(ctx, owner, message.Chat, message.Peer, message.Time, false); err != nil {
+			return nil, err
 		}
-		if _, err := insert.ExecContext(ctx, owner, message.Chat, message.ID, message.Remote, message.Text,
-			message.Time, message.Outgoing, message.Kind, message.Filename, message.Media); err != nil {
-			return err
+		result, err := insert.ExecContext(ctx, owner, message.Chat, message.ID, message.Remote, message.Text,
+			message.Time, message.Outgoing, message.Kind, message.Filename, message.Media)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := index.ExecContext(ctx, owner, message.Chat, message.ID, searchableText(message.Text)); err != nil {
+			return nil, err
+		}
+		if message.Sender != "" {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO message_senders(owner, chat, id, sender) VALUES(?,?,?,?)
+ON CONFLICT(owner, chat, id) DO NOTHING`, owner, message.Chat, message.ID, message.Sender); err != nil {
+				return nil, err
+			}
+		}
+		if message.Unread {
+			inserted, err := result.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			if inserted == 1 {
+				if _, err := tx.ExecContext(ctx, "INSERT INTO unread_messages(owner, chat, id, sent_at) VALUES(?,?,?,?)",
+					owner, message.Chat, message.ID, message.Time); err != nil {
+					return nil, err
+				}
+				latest = message
+			}
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return latest, nil
 }
 
 func (store *historyStore) previews(ctx context.Context, owner string) ([]chatPreview, error) {
@@ -102,7 +151,9 @@ func (store *historyStore) previews(ctx context.Context, owner string) ([]chatPr
 SELECT c.chat, c.peer, COALESCE((
 	SELECT substr(t.body, 1, 140) FROM texts t WHERE t.owner = c.owner AND t.chat = c.chat
 	ORDER BY t.sent_at DESC, t.id DESC LIMIT 1
-), '') AS text, c.last_time FROM chats c WHERE c.owner = ?
+), '') AS text, c.last_time, (
+	SELECT COUNT(*) FROM unread_messages u WHERE u.owner = c.owner AND u.chat = c.chat
+) AS unread FROM chats c WHERE c.owner = ?
 ORDER BY c.last_time DESC, c.chat`, owner)
 	if err != nil {
 		return nil, err
@@ -111,7 +162,7 @@ ORDER BY c.last_time DESC, c.chat`, owner)
 	result := []chatPreview{}
 	for rows.Next() {
 		var chat chatPreview
-		if err := rows.Scan(&chat.Chat, &chat.Peer, &chat.Text, &chat.Time); err != nil {
+		if err := rows.Scan(&chat.Chat, &chat.Peer, &chat.Text, &chat.Time, &chat.Unread); err != nil {
 			return nil, err
 		}
 		result = append(result, chat)
@@ -121,27 +172,36 @@ ORDER BY c.last_time DESC, c.chat`, owner)
 
 func (store *historyStore) messages(ctx context.Context, owner, chat string, limit int) ([]chatMessage, bool, error) {
 	rows, err := store.db.QueryContext(ctx, `
-SELECT id, remote, body, sent_at, outgoing, kind, filename FROM texts WHERE owner = ? AND chat = ?
-ORDER BY sent_at DESC, id DESC LIMIT ?`, owner, chat, limit+1)
+SELECT t.id, t.remote, t.body, t.sent_at, t.outgoing, t.kind, t.filename, COALESCE(s.sender, '') AS sender
+FROM texts t LEFT JOIN message_senders s ON s.owner = t.owner AND s.chat = t.chat AND s.id = t.id
+WHERE t.owner = ? AND t.chat = ? ORDER BY t.sent_at DESC, t.id DESC LIMIT ?`, owner, chat, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
 	defer rows.Close()
-	result := []chatMessage{}
-	for rows.Next() {
-		message := chatMessage{Chat: chat}
-		if err := rows.Scan(&message.ID, &message.Remote, &message.Text, &message.Time,
-			&message.Outgoing, &message.Kind, &message.Filename); err != nil {
-			return nil, false, err
-		}
-		result = append(result, message)
+	result, err := scanHistoryRows(rows, chat)
+	if err != nil {
+		return nil, false, err
 	}
 	more := len(result) > limit
 	if more {
 		result = result[:limit]
 	}
 	slices.Reverse(result)
-	return result, more, rows.Err()
+	return result, more, nil
+}
+
+func scanHistoryRows(rows *sql.Rows, chat string) ([]chatMessage, error) {
+	result := []chatMessage{}
+	for rows.Next() {
+		message := chatMessage{Chat: chat}
+		if err := rows.Scan(&message.ID, &message.Remote, &message.Text, &message.Time,
+			&message.Outgoing, &message.Kind, &message.Filename, &message.Sender); err != nil {
+			return nil, err
+		}
+		result = append(result, message)
+	}
+	return result, rows.Err()
 }
 
 func (account *accountSession) importHistory(ctx context.Context, client *whatsmeow.Client, history *events.HistorySync) {
@@ -150,7 +210,7 @@ func (account *accountSession) importHistory(ctx context.Context, client *whatsm
 			return
 		}
 		remote, err := types.ParseJID(conversation.GetID())
-		if err != nil || !isDirectChat(remote) {
+		if err != nil || !isSupportedChat(remote) {
 			continue
 		}
 		chat := canonicalChat(ctx, client, remote)
@@ -246,7 +306,7 @@ ORDER BY sent_at ASC, id ASC LIMIT 1`, owner, C.GoString(chat)).
 		return C.CString("Esta conversa precisa ter pelo menos uma mensagem conhecida.")
 	}
 	jid, err := types.ParseJID(anchor.Remote)
-	if err != nil || !isDirectChat(jid) {
+	if err != nil || !isSupportedChat(jid) {
 		return C.CString("Não foi possível identificar a mensagem de referência.")
 	}
 	info := types.MessageInfo{MessageSource: types.MessageSource{Chat: jid, IsFromMe: anchor.Outgoing},

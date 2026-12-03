@@ -27,6 +27,8 @@ type chatMessage struct {
 	Kind     string          `json:"kind,omitempty"`
 	Filename string          `json:"filename,omitempty"`
 	Media    []byte          `json:"-"`
+	Sender   string          `json:"sender,omitempty"`
+	Unread   bool            `json:"-"`
 }
 
 func recipientNumber(input string) string {
@@ -54,21 +56,33 @@ func (account *accountSession) saveMessages(client *whatsmeow.Client, previews [
 		account.Unlock()
 		return
 	}
-	store, owner, ctx := account.history, account.owner, account.context
+	store, owner, ctx, path := account.history, account.owner, account.context, account.path
 	account.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := store.save(ctx, owner, previews, messages); err != nil {
+	latest, err := store.save(ctx, owner, previews, messages)
+	if err != nil {
 		account.Lock()
 		if account.client == client {
 			account.status.HistoryError = true
 		}
 		account.Unlock()
+	} else if latest != nil {
+		if latest.Sender != "" {
+			_ = store.db.QueryRowContext(ctx, "SELECT peer FROM chats WHERE owner = ? AND chat = ?", owner, latest.Chat).
+				Scan(&latest.Peer)
+		}
+		account.Lock()
+		if account.client == client && account.owner == owner {
+			publishLinkNotice(path, *latest)
+		}
+		account.Unlock()
 	}
 }
 
-func isDirectChat(jid types.JID) bool {
-	return jid.User != "" && (jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer)
+func isSupportedChat(jid types.JID) bool {
+	return jid.User != "" && (jid.Server == types.DefaultUserServer ||
+		jid.Server == types.HiddenUserServer || jid.Server == types.GroupServer)
 }
 
 func canonicalChat(ctx context.Context, client *whatsmeow.Client, jid types.JID) types.JID {
@@ -88,13 +102,16 @@ func chatLabel(chat types.JID, name string) string {
 	if chat.Server == types.DefaultUserServer {
 		return "+" + chat.User
 	}
+	if chat.Server == types.GroupServer {
+		return "Grupo"
+	}
 	return "Contato"
 }
 
 func convertMessage(ctx context.Context, client *whatsmeow.Client, event *events.Message) (chatMessage, bool) {
 	source := event.Info.MessageSource
-	if source.IsGroup || event.IsViewOnce || event.IsEphemeral || event.IsEdit ||
-		!isDirectChat(source.Chat) || event.Info.ID == "" || event.Info.Timestamp.Unix() <= 0 {
+	if event.IsViewOnce || event.IsEphemeral || event.IsEdit ||
+		!isSupportedChat(source.Chat) || event.Info.ID == "" || event.Info.Timestamp.Unix() <= 0 {
 		return chatMessage{}, false
 	}
 	text := event.Message.GetConversation()
@@ -108,11 +125,20 @@ func convertMessage(ctx context.Context, client *whatsmeow.Client, event *events
 		alt = source.RecipientAlt
 		peer = ""
 	}
-	if alt.Server == types.DefaultUserServer {
+	sender := ""
+	if chat.Server == types.GroupServer {
+		if !source.IsFromMe {
+			sender = chatLabel(canonicalChat(ctx, client, source.Sender), peer)
+			if sender == "Contato" {
+				sender = "Participante"
+			}
+		}
+		peer = ""
+	} else if alt.Server == types.DefaultUserServer {
 		chat = alt.ToNonAD()
 	}
 	result := chatMessage{ID: event.Info.ID, Remote: source.Chat.ToNonAD().String(), Chat: chat.String(),
-		Peer: chatLabel(chat, peer), Text: text, Time: event.Info.Timestamp.Unix(), Outgoing: source.IsFromMe}
+		Peer: chatLabel(chat, peer), Text: text, Time: event.Info.Timestamp.Unix(), Outgoing: source.IsFromMe, Sender: sender}
 	if result.Text == "" {
 		ok := describeAttachment(&result, event.Message)
 		return result, ok
@@ -132,8 +158,7 @@ func NormalizeLinkRecipient(recipient *C.char) *C.char {
 //export SendLinkText
 func SendLinkText(path, recipient, body *C.char) *C.char {
 	jid, err := types.ParseJID(C.GoString(recipient))
-	if err != nil || jid.User == "" || jid.Device != 0 ||
-		(jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer) {
+	if err != nil || !isSupportedChat(jid) || jid.Device != 0 {
 		return C.CString("Destinatário inválido.")
 	}
 	text := strings.TrimSpace(C.GoString(body))
@@ -160,7 +185,7 @@ func SendLinkText(path, recipient, body *C.char) *C.char {
 		return C.CString("Envio não confirmado. Confira no celular antes de tentar novamente.")
 	}
 	remote := response.Chat
-	if !isDirectChat(remote) {
+	if !isSupportedChat(remote) {
 		remote = jid
 	}
 	chat := canonicalChat(ctx, client, jid)
