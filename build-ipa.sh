@@ -13,24 +13,35 @@ trap 'rm -rf "$stage"' EXIT
 app="$stage/Payload/IPodProbe.app"
 output="$root/build/IPodProbe.ipa"
 extra=()
+mode="${1:-}"
 
 mkdir -p "$app" "$root/build"
 plutil -lint "$root/Info.plist"
 cp "$root/Info.plist" "$app/Info.plist"
 
-if [[ "${1:-}" == "--qr" ]]; then
-    output="$root/build/IPodProbe-QR.ipa"
-    plutil -replace CFBundleIdentifier -string local.ipod.nativeprobe.qr "$app/Info.plist"
-    plutil -replace CFBundleDisplayName -string 'Teste QR' "$app/Info.plist"
+if [[ "$mode" == "--qr" || "$mode" == "--link" ]]; then
+    go_flags=()
+    if [[ "$mode" == "--link" ]]; then
+        output="$root/build/IPodProbe-Link.ipa"
+        plutil -replace CFBundleIdentifier -string local.ipod.nativeprobe.link "$app/Info.plist"
+        plutil -replace CFBundleDisplayName -string 'Vincular iPod' "$app/Info.plist"
+        extra=(-DIPOD_LINK_CLIENT "$root/LinkViewController.m")
+        go_flags=(-tags ipod_link)
+    else
+        output="$root/build/IPodProbe-QR.ipa"
+        plutil -replace CFBundleIdentifier -string local.ipod.nativeprobe.qr "$app/Info.plist"
+        plutil -replace CFBundleDisplayName -string 'Teste QR' "$app/Info.plist"
+        extra=(-DIPOD_QR_PROBE)
+    fi
     (
         cd "$root/qrengine"
         GOOS=ios GOARCH=arm64 CGO_ENABLED=1 \
             CC="$(xcrun --sdk iphoneos --find clang)" \
             CGO_CFLAGS="-target arm64-apple-ios12.0 -isysroot \"$sdk\"" \
             CGO_LDFLAGS="-target arm64-apple-ios12.0 -isysroot \"$sdk\"" \
-            go build -mod=readonly -buildmode=c-archive -o "$stage/qrengine.a" .
+            go build -mod=readonly -buildmode=c-archive ${go_flags[@]+"${go_flags[@]}"} -o "$stage/qrengine.a" .
     )
-    extra=(-DIPOD_QR_PROBE -I "$stage" "$root/security_ios12.c" "$stage/qrengine.a"
+    extra+=(-I "$stage" "$root/security_ios12.c" "$stage/qrengine.a"
            -framework CoreImage -framework CoreGraphics -framework QuartzCore -framework CoreFoundation
            -framework Security -lresolv)
 fi
@@ -40,7 +51,7 @@ xcrun --sdk iphoneos clang \
     -fobjc-arc -Wall -Wextra -framework UIKit -framework Foundation \
     "$root/main.m" ${extra[@]+"${extra[@]}"} -o "$app/IPodProbe"
 
-if [[ "${1:-}" == "--qr" ]]; then
+if [[ "$mode" == "--qr" || "$mode" == "--link" ]]; then
     imports="$(xcrun nm -u "$app/IPodProbe")"
     if grep -Eq '(^|[[:space:]])_SecTrustCopyCertificateChain([[:space:]]|$)' <<< "$imports"; then
         echo "O executável ainda importa SecTrustCopyCertificateChain do sistema." >&2

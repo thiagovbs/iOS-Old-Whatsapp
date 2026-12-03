@@ -27,3 +27,15 @@ bash build-ipa.sh --qr
 O arquivo gerado é `build/IPodProbe-QR.ipa`. Abra **Teste QR** ao lado de **Teste iPod**. O app solicita um QR diretamente do iPod e encerra a conexão antes de a imagem aparecer. O resultado esperado é **QR recebido / Sessão de teste encerrada**. A imagem serve apenas como evidência do teste e não permite vincular uma conta. O teste não persiste dados de sessão.
 
 O build QR fornece uma implementação local de `SecTrustCopyCertificateChain` para o iOS 12. Ela só lê a cadeia que o sistema já avaliou. O build falha se o executável continuar importando esse símbolo do sistema.
+
+## Vincular uma conta de teste
+
+No Mac com Xcode e Go 1.26 ou posterior, execute:
+
+```bash
+bash build-ipa.sh --link
+```
+
+O arquivo gerado é `build/IPodProbe-Link.ipa`. Abra **Vincular iPod**, escaneie o QR pelo menu **Aparelhos conectados** do celular da conta de teste e aguarde **Conectado ao WhatsApp**. Depois encerre o app pelo seletor de aplicativos e abra de novo. Se a sessão persistir, ele deve voltar a conectar sem mostrar outro QR.
+
+O app se conecta diretamente ao WhatsApp. A sessão fica na área privada do app e é excluída do backup. Para encerrar o teste, remova o iPod em **Aparelhos conectados** no celular. Esta versão valida vinculação e reconexão. A interface de conversas fica para a próxima etapa.

@@ -1,5 +1,9 @@
 #import <UIKit/UIKit.h>
 
+#ifdef IPOD_LINK_CLIENT
+extern UIViewController *CreateLinkViewController(void);
+#endif
+
 #ifdef IPOD_QR_PROBE
 #import <CoreImage/CoreImage.h>
 #import <QuartzCore/QuartzCore.h>
@@ -54,6 +58,9 @@ static void LoadProbeQR(UILabel *status, UIImageView *imageView) {
 
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+#ifdef IPOD_LINK_CLIENT
+    UIViewController *controller = CreateLinkViewController();
+#else
     UIViewController *controller = [[UIViewController alloc] init];
     controller.view.backgroundColor = [UIColor whiteColor];
 
@@ -96,6 +103,7 @@ static void LoadProbeQR(UILabel *status, UIImageView *imageView) {
         [status.trailingAnchor constraintEqualToAnchor:safeArea.trailingAnchor constant:-20],
         [status.centerYAnchor constraintEqualToAnchor:safeArea.centerYAnchor]
     ]];
+#endif
 #endif
 
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
