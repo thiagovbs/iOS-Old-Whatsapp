@@ -25,6 +25,8 @@ if [[ "$mode" == "--qr" || "$mode" == "--link" ]]; then
         output="$root/build/IPodProbe-Link.ipa"
         plutil -replace CFBundleIdentifier -string local.ipod.nativeprobe.link "$app/Info.plist"
         plutil -replace CFBundleDisplayName -string 'Vincular iPod' "$app/Info.plist"
+        plutil -replace CFBundleVersion -string 2 "$app/Info.plist"
+        plutil -replace CFBundleShortVersionString -string 0.2.0 "$app/Info.plist"
         extra=(-DIPOD_LINK_CLIENT "$root/LinkViewController.m")
         go_flags=(-tags ipod_link)
     else

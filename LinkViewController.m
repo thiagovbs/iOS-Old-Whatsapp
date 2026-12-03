@@ -11,6 +11,14 @@
 @property (nonatomic, strong) UIButton *retry;
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic, copy) NSString *shownCode;
+@property (nonatomic, strong) UIStackView *pairingPanel;
+@property (nonatomic, strong) UIStackView *chatPanel;
+@property (nonatomic, strong) UITextField *recipient;
+@property (nonatomic, strong) UITextField *draft;
+@property (nonatomic, strong) UITextView *transcript;
+@property (nonatomic, strong) UILabel *sendStatus;
+@property (nonatomic, strong) UIButton *sendButton;
+@property (nonatomic) BOOL sending;
 @end
 
 @implementation LinkViewController
@@ -37,6 +45,7 @@
     [self.retry setTitle:@"Tentar novamente" forState:UIControlStateNormal];
     [self.retry addTarget:self action:@selector(startSession) forControlEvents:UIControlEventTouchUpInside];
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[self.status, self.codeView, self.retry]];
+    self.pairingPanel = stack;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.alignment = UIStackViewAlignmentCenter;
@@ -49,7 +58,79 @@
         [stack.centerYAnchor constraintEqualToAnchor:safeArea.centerYAnchor],
         [self.status.widthAnchor constraintLessThanOrEqualToAnchor:stack.widthAnchor]
     ]];
+    [self prepareChatPanel];
     [self startSession];
+}
+
+- (void)prepareChatPanel {
+    UILabel *heading = [[UILabel alloc] init];
+    heading.text = @"Conectado ao WhatsApp";
+    heading.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    self.recipient = [[UITextField alloc] init];
+    self.recipient.placeholder = @"Número com código do país";
+    self.recipient.borderStyle = UITextBorderStyleRoundedRect;
+    self.recipient.keyboardType = UIKeyboardTypePhonePad;
+    self.recipient.accessibilityLabel = @"Número de destino";
+    self.draft = [[UITextField alloc] init];
+    self.draft.placeholder = @"Mensagem";
+    self.draft.borderStyle = UITextBorderStyleRoundedRect;
+    self.draft.accessibilityLabel = @"Mensagem de texto";
+
+    self.sendButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.sendButton setTitle:@"Enviar" forState:UIControlStateNormal];
+    [self.sendButton addTarget:self action:@selector(sendText) forControlEvents:UIControlEventTouchUpInside];
+    self.sendStatus = [[UILabel alloc] init];
+    self.sendStatus.numberOfLines = 0;
+    self.sendStatus.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+
+    self.transcript = [[UITextView alloc] init];
+    self.transcript.editable = NO;
+    self.transcript.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    self.transcript.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1];
+    self.transcript.accessibilityLabel = @"Mensagens recentes";
+    [self.transcript setContentHuggingPriority:UILayoutPriorityDefaultLow
+                                     forAxis:UILayoutConstraintAxisVertical];
+
+    self.chatPanel = [[UIStackView alloc] initWithArrangedSubviews:@[
+        heading, self.recipient, self.draft, self.sendButton, self.sendStatus, self.transcript
+    ]];
+    self.chatPanel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.chatPanel.axis = UILayoutConstraintAxisVertical;
+    self.chatPanel.spacing = 8;
+    self.chatPanel.hidden = YES;
+    [self.view addSubview:self.chatPanel];
+    UILayoutGuide *safeArea = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.chatPanel.topAnchor constraintEqualToAnchor:safeArea.topAnchor constant:12],
+        [self.chatPanel.bottomAnchor constraintEqualToAnchor:safeArea.bottomAnchor constant:-12],
+        [self.chatPanel.leadingAnchor constraintEqualToAnchor:safeArea.leadingAnchor constant:14],
+        [self.chatPanel.trailingAnchor constraintEqualToAnchor:safeArea.trailingAnchor constant:-14]
+    ]];
+}
+
+- (void)sendText {
+    if (self.sending) {
+        return;
+    }
+    NSString *number = [self.recipient.text copy] ?: @"";
+    NSString *text = [self.draft.text copy] ?: @"";
+    self.sending = YES;
+    self.sendButton.enabled = NO;
+    self.sendStatus.text = @"Enviando…";
+    [self.view endEditing:YES];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *raw = SendLinkText((char *)number.UTF8String, (char *)text.UTF8String);
+        NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
+        free(raw);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.sending = NO;
+            self.sendButton.enabled = YES;
+            if (!error && [self.draft.text isEqualToString:text]) {
+                self.draft.text = @"";
+            }
+            self.sendStatus.text = error ?: @"Envio confirmado pelo WhatsApp.";
+        });
+    });
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -112,6 +193,25 @@
     };
     self.status.text = messages[state] ?: @"Falha no teste de vinculação.";
     self.retry.hidden = [result[@"busy"] boolValue];
+
+    BOOL connected = [state isEqualToString:@"connected"];
+    if (!connected && !self.chatPanel.hidden) {
+        [self.view endEditing:YES];
+    }
+    self.pairingPanel.hidden = connected;
+    self.chatPanel.hidden = !connected;
+    if (connected) {
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        for (NSDictionary *entry in result[@"messages"]) {
+            NSString *direction = [entry[@"outgoing"] boolValue] ? @"Para" : @"De";
+            [lines addObject:[NSString stringWithFormat:@"%@ %@\n%@", direction, entry[@"peer"], entry[@"text"]]];
+        }
+        NSString *recent = lines.count ? [lines componentsJoinedByString:@"\n\n"] : @"Nenhuma mensagem nesta sessão.";
+        if (![self.transcript.text isEqualToString:recent]) {
+            self.transcript.text = recent;
+            [self.transcript scrollRangeToVisible:NSMakeRange(recent.length - 1, 1)];
+        }
+    }
 
     NSString *code = result[@"qr"];
     if (code.length == 0) {

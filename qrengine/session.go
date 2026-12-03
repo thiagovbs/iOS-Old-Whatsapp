@@ -34,14 +34,17 @@ func openSession(ctx context.Context, path string) (*sqlstore.Container, *store.
 }
 
 type linkStatus struct {
-	State string `json:"state"`
-	QR    string `json:"qr,omitempty"`
-	Busy  bool   `json:"busy"`
+	State    string        `json:"state"`
+	QR       string        `json:"qr,omitempty"`
+	Busy     bool          `json:"busy"`
+	Messages []chatMessage `json:"messages,omitempty"`
 }
 
 var linkSession struct {
 	sync.Mutex
-	status linkStatus
+	status  linkStatus
+	client  *whatsmeow.Client
+	context context.Context
 }
 
 func setLinkStatus(state, qr string) {
@@ -55,6 +58,8 @@ func runLinkSession(path string) {
 	defer func() {
 		linkSession.Lock()
 		linkSession.status.Busy = false
+		linkSession.client = nil
+		linkSession.context = nil
 		linkSession.Unlock()
 	}()
 
@@ -73,6 +78,10 @@ func runLinkSession(path string) {
 
 	client := whatsmeow.NewClient(device, waLog.Noop)
 	defer client.Disconnect()
+	linkSession.Lock()
+	linkSession.client = client
+	linkSession.context = ctx
+	linkSession.Unlock()
 	var codes <-chan whatsmeow.QRChannelItem
 	if device.ID == nil {
 		codes, err = client.GetQRChannel(ctx)
@@ -86,7 +95,9 @@ func runLinkSession(path string) {
 	disconnected := make(chan struct{}, 1)
 	failed := make(chan string, 1)
 	client.AddEventHandler(func(event any) {
-		switch event.(type) {
+		switch value := event.(type) {
+		case *events.Message:
+			recordIncomingText(client, value)
 		case *events.Connected:
 			select {
 			case connected <- struct{}{}:

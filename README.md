@@ -38,4 +38,10 @@ bash build-ipa.sh --link
 
 O arquivo gerado é `build/IPodProbe-Link.ipa`. Abra **Vincular iPod**, escaneie o QR pelo menu **Aparelhos conectados** do celular da conta de teste e aguarde **Conectado ao WhatsApp**. Depois encerre o app pelo seletor de aplicativos e abra de novo. Se a sessão persistir, ele deve voltar a conectar sem mostrar outro QR.
 
-O app se conecta diretamente ao WhatsApp. A sessão fica na área privada do app e é excluída do backup. Para encerrar o teste, remova o iPod em **Aparelhos conectados** no celular. Esta versão valida vinculação e reconexão. A interface de conversas fica para a próxima etapa.
+O app se conecta diretamente ao WhatsApp. A sessão fica na área privada do app e é excluída do backup. Para encerrar o teste, remova o iPod em **Aparelhos conectados** no celular.
+
+## Testar mensagens de texto
+
+Instale o IPA atualizado por cima da versão de vinculação, sem desinstalar antes, para preservar a sessão. Com o app conectado, use o campo de número com código do país e DDD e envie uma mensagem para um contato que participa do teste. Confira o recebimento no outro telefone e responda de lá.
+
+O app mostra até 30 mensagens individuais de texto da sessão atual. A lista fica em memória e não carrega histórico ao reabrir. Grupos, mídias e notificações em segundo plano ficam fora deste teste.
