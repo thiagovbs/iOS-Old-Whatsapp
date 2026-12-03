@@ -25,3 +25,5 @@ bash build-ipa.sh --qr
 ```
 
 O arquivo gerado é `build/IPodProbe-QR.ipa`. Abra **Teste QR** ao lado de **Teste iPod**. O app solicita um QR diretamente do iPod e encerra a conexão antes de a imagem aparecer. O resultado esperado é **QR recebido / Sessão de teste encerrada**. A imagem serve apenas como evidência do teste e não permite vincular uma conta. O teste não persiste dados de sessão.
+
+O build QR fornece uma implementação local de `SecTrustCopyCertificateChain` para o iOS 12. Ela só lê a cadeia que o sistema já avaliou. O build falha se o executável continuar importando esse símbolo do sistema.

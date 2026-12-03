@@ -30,7 +30,7 @@ if [[ "${1:-}" == "--qr" ]]; then
             CGO_LDFLAGS="-target arm64-apple-ios12.0 -isysroot \"$sdk\"" \
             go build -mod=readonly -buildmode=c-archive -o "$stage/qrengine.a" .
     )
-    extra=(-DIPOD_QR_PROBE -I "$stage" "$stage/qrengine.a"
+    extra=(-DIPOD_QR_PROBE -I "$stage" "$root/security_ios12.c" "$stage/qrengine.a"
            -framework CoreImage -framework CoreGraphics -framework QuartzCore -framework CoreFoundation
            -framework Security -lresolv)
 fi
@@ -39,6 +39,14 @@ xcrun --sdk iphoneos clang \
     -target arm64-apple-ios12.0 -isysroot "$sdk" \
     -fobjc-arc -Wall -Wextra -framework UIKit -framework Foundation \
     "$root/main.m" ${extra[@]+"${extra[@]}"} -o "$app/IPodProbe"
+
+if [[ "${1:-}" == "--qr" ]]; then
+    imports="$(xcrun nm -u "$app/IPodProbe")"
+    if grep -Eq '(^|[[:space:]])_SecTrustCopyCertificateChain([[:space:]]|$)' <<< "$imports"; then
+        echo "O executável ainda importa SecTrustCopyCertificateChain do sistema." >&2
+        exit 1
+    fi
+fi
 
 codesign --force --sign - --digest-algorithm=sha1,sha256 "$app"
 codesign --verify --strict "$app"
