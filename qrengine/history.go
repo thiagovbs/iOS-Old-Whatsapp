@@ -149,7 +149,7 @@ func (account *accountSession) importHistory(ctx context.Context, client *whatsm
 		if ctx.Err() != nil {
 			return
 		}
-		remote, err := types.ParseJID(conversation.GetId())
+		remote, err := types.ParseJID(conversation.GetID())
 		if err != nil || !isDirectChat(remote) {
 			continue
 		}
