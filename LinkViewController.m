@@ -617,6 +617,9 @@ static UIImage *MenuIcon(NSUInteger index) {
 @property (nonatomic, copy) NSString *renderedQR;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *paths;
 @property (nonatomic) BOOL showingAccounts;
+@property (nonatomic) BOOL showingArchived;
+@property (nonatomic) BOOL chatActionPending;
+@property (nonatomic) NSUInteger chatRevision;
 @property (nonatomic, copy) NSArray<NSDictionary *> *storedChats;
 @property (nonatomic) BOOL readingChats;
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *accountUnread;
@@ -655,6 +658,9 @@ static UIImage *MenuIcon(NSUInteger index) {
     self.table.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
     self.table.dataSource = self;
     self.table.delegate = self;
+    self.table.allowsMultipleSelectionDuringEditing = YES;
+    [self.table addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self
+        action:@selector(longPressConversation:)]];
     [self.view addSubview:self.table];
     self.searchEntry = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, 320, 48)];
     self.searchEntry.searchBarStyle = UISearchBarStyleMinimal;
@@ -781,8 +787,24 @@ static UIImage *MenuIcon(NSUInteger index) {
     if (self.activePath) StartLinkSession((char *)self.activePath.fileSystemRepresentation);
 }
 
-- (void)showChats { self.showingAccounts = NO; [self refresh]; }
-- (void)showAccounts { self.showingAccounts = YES; [self refresh]; }
+- (void)showChats {
+    [self.table setEditing:NO animated:NO];
+    self.showingAccounts = NO;
+    self.showingArchived = NO;
+    [self refresh];
+}
+
+- (void)showAccounts {
+    [self.table setEditing:NO animated:NO];
+    self.showingAccounts = YES;
+    self.showingArchived = NO;
+    [self refresh];
+}
+
+- (void)showArchived {
+    self.showingArchived = YES;
+    [self refresh];
+}
 
 - (void)addAccount {
     NSDictionary *entry = @{@"id": [NSUUID UUID].UUIDString,
@@ -823,30 +845,47 @@ static UIImage *MenuIcon(NSUInteger index) {
         }
         [rows addObject:@{@"title": @"Adicionar conta", @"subtitle": @"Vincular pelo QR"}];
     } else {
-        if (!self.table.tableHeaderView) self.table.tableHeaderView = self.searchEntry;
-        self.title = @"Conversas";
-        for (NSDictionary *entry in self.accounts) {
-            if ([entry[@"id"] isEqualToString:self.activeID]) {
-                self.title = [@"Conversas · " stringByAppendingString:entry[@"name"]];
-                break;
+        UIView *header = self.showingArchived ? nil : self.searchEntry;
+        if (self.table.tableHeaderView != header) self.table.tableHeaderView = header;
+        self.title = self.showingArchived ? @"Arquivadas" : @"Conversas";
+        if (!self.showingArchived) {
+            for (NSDictionary *entry in self.accounts) {
+                if ([entry[@"id"] isEqualToString:self.activeID]) {
+                    self.title = [@"Conversas · " stringByAppendingString:entry[@"name"]];
+                    break;
+                }
             }
         }
         [self requestChatPreviews];
+        NSInteger archivedCount = 0;
+        NSInteger archivedUnread = 0;
         for (NSDictionary *message in self.storedChats) {
+            BOOL archived = [message[@"archived"] boolValue];
+            if (archived) {
+                archivedCount++;
+                archivedUnread += [message[@"unread"] integerValue];
+            }
+            if (archived != self.showingArchived) continue;
             NSString *subtitle = [message[@"text"] length] ? message[@"text"] : @"Abra para ver a conversa";
             BOOL group = [message[@"chat"] hasSuffix:@"@g.us"];
             [rows addObject:@{@"chat": message[@"chat"], @"title": message[@"peer"],
                               @"subtitle": group ? [@"Grupo · " stringByAppendingString:subtitle] : subtitle,
                               @"time": MessageTime(message[@"time"]), @"unread": message[@"unread"] ?: @0}];
         }
+        if (!self.showingArchived && archivedCount > 0) {
+            NSString *subtitle = archivedCount == 1 ? @"1 conversa" :
+                [NSString stringWithFormat:@"%ld conversas", (long)archivedCount];
+            [rows insertObject:@{@"archive_folder": @YES, @"title": @"Arquivadas",
+                                 @"subtitle": subtitle, @"unread": @(archivedUnread)} atIndex:0];
+        }
     }
-    BOOL needsLink = !self.showingAccounts && rows.count == 0 && ![state isEqualToString:@"connected"];
+    BOOL needsLink = !self.showingAccounts && !self.showingArchived && rows.count == 0 && ![state isEqualToString:@"connected"];
     self.linkPanel.hidden = !needsLink;
     self.table.hidden = needsLink;
     self.hint.hidden = rows.count > 0 || self.showingAccounts;
-    self.hint.text = [snapshot[@"history_error"] boolValue]
+    self.hint.text = self.showingArchived ? @"Nenhuma conversa arquivada." : ([snapshot[@"history_error"] boolValue]
         ? @"Não foi possível salvar parte do histórico."
-        : @"Aguardando histórico do celular. Toque em Nova para iniciar uma conversa.";
+        : @"Aguardando histórico do celular. Toque em Nova para iniciar uma conversa.");
     self.linkStatus.text = self.activePath ? ConnectionText(state) : @"Armazenamento indisponível.";
     self.connect.hidden = [snapshot[@"busy"] boolValue];
     NSString *code = needsLink ? snapshot[@"qr"] : nil;
@@ -869,20 +908,171 @@ static UIImage *MenuIcon(NSUInteger index) {
         }
     }
     if (![self.rows isEqualToArray:rows]) {
+        NSArray *selection = [self selectedConversationIDs];
         self.rows = rows;
         [self.table reloadData];
+        if (self.table.isEditing && selection.count) {
+            for (NSUInteger index = 0; index < rows.count; index++) {
+                NSString *chat = rows[index][@"chat"];
+                if (chat && [selection containsObject:chat]) {
+                    [self.table selectRowAtIndexPath:[NSIndexPath indexPathForRow:index inSection:0]
+                                          animated:NO scrollPosition:UITableViewScrollPositionNone];
+                }
+            }
+        }
     }
+    [self updateChatActions];
 }
 
 - (void)requestChatPreviews {
     if (self.readingChats || !self.activePath) return;
     self.readingChats = YES;
     NSString *path = self.activePath;
+    NSUInteger revision = self.chatRevision;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSArray *chats = DecodeJSON(ReadLinkChats((char *)path.fileSystemRepresentation));
         dispatch_async(dispatch_get_main_queue(), ^{
             self.readingChats = NO;
-            if ([self.activePath isEqualToString:path]) self.storedChats = chats;
+            if ([self.activePath isEqualToString:path] && self.chatRevision == revision && chats) self.storedChats = chats;
+        });
+    });
+}
+
+- (NSArray<NSString *> *)selectedConversationIDs {
+    NSMutableArray *ids = [NSMutableArray array];
+    if (self.table.isEditing) {
+        for (NSIndexPath *index in self.table.indexPathsForSelectedRows) {
+            if (index.row < (NSInteger)self.rows.count && self.rows[index.row][@"chat"]) {
+                [ids addObject:self.rows[index.row][@"chat"]];
+            }
+        }
+    }
+    return ids;
+}
+
+- (void)updateChatActions {
+    if (self.showingAccounts) {
+        self.navigationItem.leftBarButtonItem = nil;
+        self.navigationItem.rightBarButtonItem = nil;
+        return;
+    }
+    if (self.table.isEditing) {
+        NSUInteger count = [self selectedConversationIDs].count;
+        if (self.navigationItem.leftBarButtonItem.action != @selector(endChatSelection)) {
+            self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Concluir"
+                style:UIBarButtonItemStylePlain target:self action:@selector(endChatSelection)];
+        }
+        NSString *title = count ? [NSString stringWithFormat:@"Ações (%lu)", (unsigned long)count] : @"Ações";
+        if (self.navigationItem.rightBarButtonItem.action != @selector(selectedChatActions)) {
+            self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:title
+                style:UIBarButtonItemStyleDone target:self action:@selector(selectedChatActions)];
+        }
+        self.navigationItem.rightBarButtonItem.title = title;
+        self.navigationItem.rightBarButtonItem.enabled = count > 0 && !self.chatActionPending;
+        return;
+    }
+    if (!self.showingArchived) {
+        self.navigationItem.leftBarButtonItem = nil;
+    } else if (self.navigationItem.leftBarButtonItem.action != @selector(showChats)) {
+        self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Conversas"
+            style:UIBarButtonItemStylePlain target:self action:@selector(showChats)];
+    }
+    BOOL hasChats = self.rows.count > 1 || (self.rows.count == 1 && self.rows.firstObject[@"chat"]);
+    if (!hasChats) {
+        self.navigationItem.rightBarButtonItem = nil;
+    } else if (self.navigationItem.rightBarButtonItem.action != @selector(beginChatSelection)) {
+        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Selecionar"
+            style:UIBarButtonItemStylePlain target:self action:@selector(beginChatSelection)];
+    }
+    self.navigationItem.rightBarButtonItem.enabled = !self.chatActionPending;
+}
+
+- (void)beginChatSelection {
+    [self.table setEditing:YES animated:YES];
+    [self updateChatActions];
+}
+
+- (void)endChatSelection {
+    [self.table setEditing:NO animated:YES];
+    [self updateChatActions];
+}
+
+- (void)selectedChatActions {
+    [self presentChatActions:[self selectedConversationIDs] title:@"Conversas selecionadas" anchor:self.navigationItem.rightBarButtonItem];
+}
+
+- (void)longPressConversation:(UILongPressGestureRecognizer *)press {
+    if (press.state != UIGestureRecognizerStateBegan || self.table.isEditing || self.showingAccounts) return;
+    NSIndexPath *index = [self.table indexPathForRowAtPoint:[press locationInView:self.table]];
+    if (!index || index.row >= (NSInteger)self.rows.count) return;
+    NSDictionary *row = self.rows[index.row];
+    if (row[@"chat"]) [self presentChatActions:@[row[@"chat"]] title:row[@"title"] anchor:nil];
+}
+
+- (void)presentChatActions:(NSArray<NSString *> *)chats title:(NSString *)title anchor:(UIBarButtonItem *)anchor {
+    if (chats.count == 0 || self.chatActionPending || self.presentedViewController) return;
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSString *archive = self.showingArchived ? @"restore" : @"archive";
+    NSString *path = self.activePath;
+    __weak typeof(self) weakSelf = self;
+    [menu addAction:[UIAlertAction actionWithTitle:self.showingArchived ? @"Desarquivar" : @"Arquivar"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [weakSelf applyChatAction:archive chats:chats path:path]; }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Excluir" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [weakSelf confirmChatDeletion:chats path:path];
+        });
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    if (anchor) {
+        menu.popoverPresentationController.barButtonItem = anchor;
+    } else {
+        menu.popoverPresentationController.sourceView = self.table;
+        menu.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.table.bounds), CGRectGetMidY(self.table.bounds), 1, 1);
+    }
+    [self presentViewController:menu animated:YES completion:nil];
+}
+
+- (void)confirmChatDeletion:(NSArray<NSString *> *)chats path:(NSString *)path {
+    if (self.chatActionPending || self.presentedViewController || ![self.activePath isEqualToString:path]) return;
+    NSString *title = chats.count == 1 ? @"Excluir conversa?" :
+        [NSString stringWithFormat:@"Excluir %lu conversas?", (unsigned long)chats.count];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+        message:@"O histórico selecionado será apagado deste iPod." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Excluir deste iPod" style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *action) { [weakSelf applyChatAction:@"delete" chats:chats path:path]; }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)applyChatAction:(NSString *)action chats:(NSArray<NSString *> *)chats path:(NSString *)path {
+    if (self.chatActionPending || ![self.activePath isEqualToString:path] || chats.count == 0) return;
+    NSData *encoded = [NSJSONSerialization dataWithJSONObject:chats options:0 error:NULL];
+    if (!encoded) return;
+    NSString *selection = [[NSString alloc] initWithData:encoded encoding:NSUTF8StringEncoding];
+    NSUInteger revision = ++self.chatRevision;
+    self.chatActionPending = YES;
+    [self updateChatActions];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *raw = ApplyLinkChatAction((char *)path.fileSystemRepresentation, (char *)action.UTF8String,
+                                        (char *)selection.UTF8String);
+        NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
+        free(raw);
+        NSArray *chats = error ? nil : DecodeJSON(ReadLinkChats((char *)path.fileSystemRepresentation));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.chatActionPending = NO;
+            if (![self.activePath isEqualToString:path] || self.chatRevision != revision) return;
+            if (error && !self.presentedViewController) {
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"RetroZap" message:error
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                [self presentViewController:alert animated:YES completion:nil];
+            }
+            if (!error) {
+                if (chats) self.storedChats = chats;
+                [self endChatSelection];
+            }
+            [self refresh];
         });
     });
 }
@@ -971,11 +1161,51 @@ static UIImage *MenuIcon(NSUInteger index) {
 - (void)openNotice:(NSDictionary *)notice {
     NSString *account = [self.paths allKeysForObject:notice[@"path"]].firstObject;
     if (!account || ![notice[@"chat"] length]) return;
+    [self endChatSelection];
     if (![account isEqualToString:self.activeID]) [self openAccount:account];
     [self openChat:notice[@"chat"] title:notice[@"peer"]];
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.rows.count; }
+
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+    return !self.showingAccounts && self.rows[indexPath.row][@"chat"] != nil;
+}
+
+- (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return UITableViewCellEditingStyleNone;
+}
+
+- (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    return tableView.isEditing && !self.rows[indexPath.row][@"chat"] ? nil : indexPath;
+}
+
+- (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.isEditing) [self updateChatActions];
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSString *chat = self.rows[indexPath.row][@"chat"];
+    if (self.showingAccounts || self.chatActionPending || tableView.isEditing || !chat) return nil;
+    NSString *path = self.activePath;
+    NSString *action = self.showingArchived ? @"restore" : @"archive";
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *archive = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
+        title:self.showingArchived ? @"Desarquivar" : @"Arquivar"
+        handler:^(UIContextualAction *item, UIView *view, void (^completion)(BOOL)) {
+            completion(YES);
+            [weakSelf applyChatAction:action chats:@[chat] path:path];
+        }];
+    archive.backgroundColor = Color(0x128C7E);
+    UIContextualAction *trash = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
+        title:@"Excluir" handler:^(UIContextualAction *item, UIView *view, void (^completion)(BOOL)) {
+            completion(YES);
+            [weakSelf confirmChatDeletion:@[chat] path:path];
+        }];
+    UISwipeActionsConfiguration *configuration = [UISwipeActionsConfiguration configurationWithActions:@[archive, trash]];
+    configuration.performsFirstActionWithFullSwipe = NO;
+    return configuration;
+}
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSDictionary *row = self.rows[indexPath.row];
@@ -1005,11 +1235,17 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.isEditing) {
+        [self updateChatActions];
+        return;
+    }
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSDictionary *row = self.rows[indexPath.row];
     if (self.showingAccounts) {
         if (row[@"id"]) [self openAccount:row[@"id"]];
         else [self addAccount];
+    } else if ([row[@"archive_folder"] boolValue]) {
+        [self showArchived];
     } else {
         [self openChat:row[@"chat"] title:row[@"title"]];
     }

@@ -16,6 +16,7 @@ O RetroZap dá uma nova função a um iPod que já ficou para trás nas atualiza
 - **Alternar entre contas.** O menu flutuante leva a **Conversas**, **Nova** e **Contas**. Cada conta tem sua própria sessão e histórico, e as outras contas continuam conectadas enquanto o app está aberto.
 - **Acompanhar novas mensagens.** Avisos dentro do RetroZap levam à conversa certa, inclusive quando a mensagem chega em outra conta. Os contadores mostram o que ainda está por ler.
 - **Encontrar uma mensagem.** Busque pelo texto na lista de conversas ou dentro de uma conversa. Toque no resultado para abrir a mensagem no contexto em que ela chegou.
+- **Organizar conversas.** Deslize ou mantenha uma conversa pressionada para arquivar, desarquivar ou excluir. Use **Selecionar** para aplicar a mesma ação a várias conversas. Essas ações organizam o histórico local do RetroZap. A exclusão pede confirmação.
 
 ## Para qual aparelho?
 

@@ -26,12 +26,13 @@ type chatPreview struct {
 	Text          string `json:"text"`
 	Time          int64  `json:"time"`
 	Unread        int    `json:"unread"`
+	Archived      bool   `json:"archived"`
 	Authoritative bool   `json:"-"`
 }
 
 func openHistory(ctx context.Context, sessionPath string) (*historyStore, error) {
 	address := url.URL{Scheme: "file", Path: filepath.Join(filepath.Dir(sessionPath), "history.sqlite"),
-		RawQuery: "_journal_mode=WAL&_busy_timeout=5000"}
+		RawQuery: "_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate"}
 	db, err := sql.Open("sqlite3", address.String())
 	if err != nil {
 		return nil, err
@@ -61,6 +62,10 @@ CREATE TABLE IF NOT EXISTS unread_messages (
 CREATE TABLE IF NOT EXISTS message_search (
 	owner TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
 	PRIMARY KEY(owner, chat, id)
+);
+CREATE TABLE IF NOT EXISTS chat_flags (
+	owner TEXT NOT NULL, chat TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
+	deleted_before INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner, chat)
 );
 `)
 	if err != nil {
@@ -100,7 +105,26 @@ ON CONFLICT(owner, chat, id) DO NOTHING`)
 		return nil, err
 	}
 	defer index.Close()
+	cutoffs := make(map[string]int64)
+	cutoffFor := func(chat string) (int64, error) {
+		if cutoff, ok := cutoffs[chat]; ok {
+			return cutoff, nil
+		}
+		var cutoff int64
+		err := tx.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT deleted_before FROM chat_flags WHERE owner = ? AND chat = ?), 0)`,
+			owner, chat).Scan(&cutoff)
+		cutoffs[chat] = cutoff
+		return cutoff, err
+	}
 	for _, chat := range previews {
+		cutoff, err := cutoffFor(chat.Chat)
+		if err != nil {
+			return nil, err
+		}
+		if cutoff > 0 && chat.Time <= cutoff {
+			continue
+		}
 		if _, err := update.ExecContext(ctx, owner, chat.Chat, chat.Peer, chat.Time, chat.Authoritative); err != nil {
 			return nil, err
 		}
@@ -108,6 +132,13 @@ ON CONFLICT(owner, chat, id) DO NOTHING`)
 	var latest *chatMessage
 	for i := range messages {
 		message := &messages[i]
+		cutoff, err := cutoffFor(message.Chat)
+		if err != nil {
+			return nil, err
+		}
+		if cutoff > 0 && message.Time <= cutoff {
+			continue
+		}
 		if _, err := update.ExecContext(ctx, owner, message.Chat, message.Peer, message.Time, false); err != nil {
 			return nil, err
 		}
@@ -153,7 +184,8 @@ SELECT c.chat, c.peer, COALESCE((
 	ORDER BY t.sent_at DESC, t.id DESC LIMIT 1
 ), '') AS text, c.last_time, (
 	SELECT COUNT(*) FROM unread_messages u WHERE u.owner = c.owner AND u.chat = c.chat
-) AS unread FROM chats c WHERE c.owner = ?
+) AS unread, COALESCE(f.archived, 0) AS archived
+FROM chats c LEFT JOIN chat_flags f ON f.owner = c.owner AND f.chat = c.chat WHERE c.owner = ?
 ORDER BY c.last_time DESC, c.chat`, owner)
 	if err != nil {
 		return nil, err
@@ -162,7 +194,7 @@ ORDER BY c.last_time DESC, c.chat`, owner)
 	result := []chatPreview{}
 	for rows.Next() {
 		var chat chatPreview
-		if err := rows.Scan(&chat.Chat, &chat.Peer, &chat.Text, &chat.Time, &chat.Unread); err != nil {
+		if err := rows.Scan(&chat.Chat, &chat.Peer, &chat.Text, &chat.Time, &chat.Unread, &chat.Archived); err != nil {
 			return nil, err
 		}
 		result = append(result, chat)
