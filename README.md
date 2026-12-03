@@ -1,51 +1,47 @@
-# Teste de execução nativa no iPod
+<p align="center">
+  <img src="RetroZap-icon.png" width="112" alt="Ícone do RetroZap">
+</p>
 
-Este protótipo valida a compilação, a instalação e a abertura de um app próprio no iPod touch 6 com iOS 12.5.8. A tela mostra **App iniciado** e a versão do sistema. É o primeiro teste antes de integrar o motor de mensagens.
+<h1 align="center">RetroZap</h1>
 
-## Compilar no Mac
+<p align="center">Um cliente independente para conversar pelo WhatsApp em um iPod touch com iOS 12.</p>
 
-Com o Xcode instalado e selecionado como ferramenta de desenvolvimento, execute na raiz do projeto:
+O RetroZap dá uma nova função a um iPod que já ficou para trás nas atualizações. O app roda no próprio aparelho, conecta pelo Wi‑Fi e usa o teclado nativo do iOS. O computador só entra para compilar uma versão do app.
 
-```bash
-bash build-ipa.sh
-```
+## O que você pode fazer
 
-O script compila o app para ARM64 com alvo iOS 12.0 e gera `build/IPodProbe.ipa`. Ele confere a assinatura ad hoc local, a arquitetura, a versão mínima no Mach-O e a integridade do IPA. O fluxo se destina ao iPod de teste com jailbreak e AppSync Unified.
+- **Conversar pelo iPod.** Abra uma conversa, envie texto e receba respostas da sua conta vinculada.
+- **Retomar conversas existentes.** O RetroZap importa o histórico que o celular disponibilizar e guarda uma cópia local por conta. Dentro de uma conversa, **Mais antigas** mostra o que já está salvo ou pede mais mensagens ao celular.
+- **Trocar anexos.** Use o seletor de Arquivos para enviar imagens JPG e PNG, documentos e figurinhas WebP estáticas. Toque em um anexo recebido para baixá-lo e abrir a prévia quando o formato for compatível.
+- **Alternar entre contas.** O menu flutuante leva a **Conversas**, **Nova** e **Contas**. Cada conta tem sua própria sessão e histórico, e as outras contas continuam conectadas enquanto o app está aberto.
 
-## Validar no iPod
+## Para qual aparelho?
 
-Transfira o IPA para a pasta Documentos do iPod. Instale pelo Filza e abra **Teste iPod**. O resultado esperado é **App iniciado / iOS 12.5.8**. Se o app não abrir, procure um relatório referente a `IPodProbe` em `/var/mobile/Library/Logs/CrashReporter`.
+O projeto foi criado para o **iPod touch de 6ª geração com iOS 12.5.8 e jailbreak**. A vinculação e a troca de mensagens de texto já funcionaram nesse aparelho. Histórico e anexos são recursos novos e ainda precisam de validação nele. O histórico disponível depende do celular e da conta. Esta versão trabalha com conversas individuais e não oferece chamadas, grupos ou notificações em segundo plano.
 
-## Prova de conceito do QR
+RetroZap é um projeto independente e não tem vínculo com WhatsApp ou Meta.
 
-O build sem argumentos funciona sem rede. A variante de QR usa o Go 1.26 ou posterior e inclui o motor no executável.
+<details>
+<summary>Compilar e instalar</summary>
 
-```bash
-bash build-ipa.sh --qr
-```
+### RetroZap para o iPod
 
-O arquivo gerado é `build/IPodProbe-QR.ipa`. Abra **Teste QR** ao lado de **Teste iPod**. O app solicita um QR diretamente do iPod e encerra a conexão antes de a imagem aparecer. O resultado esperado é **QR recebido / Sessão de teste encerrada**. A imagem serve apenas como evidência do teste e não permite vincular uma conta. O teste não persiste dados de sessão.
-
-O build QR fornece uma implementação local de `SecTrustCopyCertificateChain` para o iOS 12. Ela só lê a cadeia que o sistema já avaliou. O build falha se o executável continuar importando esse símbolo do sistema.
-
-As variantes `--qr` e `--link` usam uma cópia temporária do Go para corrigir a rotina ARM64 de espera que causava `SIGILL` no iPod. O script verifica a rotina no executável final.
-
-## Vincular uma conta de teste
-
-No Mac com Xcode e Go 1.26 ou posterior, execute:
+No Mac, com Xcode e Go 1.26 ou posterior:
 
 ```bash
 bash build-ipa.sh --link
 ```
 
-O arquivo gerado é `build/IPodProbe-Link.ipa`. Abra **RetroZap**. Para vincular, escaneie o QR pelo menu **Aparelhos conectados** do celular e aguarde a lista de conversas. A sessão da versão anterior continua na **Conta principal** quando o IPA é instalado por cima do existente.
+O arquivo gerado é `build/IPodProbe-Link.ipa`. No iPod com AppSync Unified, abra o IPA pelo Filza. Em uma atualização, instale por cima da versão anterior para preservar a sessão. Para adicionar uma conta, abra **Contas → Adicionar conta** e escaneie o QR em **Aparelhos conectados** no celular.
 
-O app se conecta diretamente ao WhatsApp. A sessão fica na área privada do app e é excluída do backup. Para encerrar o teste, remova o iPod em **Aparelhos conectados** no celular.
+O histórico fica na área privada do app e é excluído do backup. Atualizar o app não força um novo lote de histórico para contas já vinculadas. Para solicitar mensagens anteriores de uma conversa, o celular precisa reconhecer uma mensagem já conhecida no iPod.
 
-## Conversas e contas
+O limite de anexos é 20 MB. O envio de figurinhas aceita WebP estático de 512 × 512 e até 100 KB. Algumas prévias antigas ou animadas podem estar disponíveis apenas como arquivo. Anexos cujo download expirou no WhatsApp podem não abrir.
 
-Use **Nova** no menu inferior para começar uma conversa pelo número internacional. A lista mostra as conversas da conta selecionada. Toque em uma conversa para abrir as mensagens e digitar com o teclado padrão do iOS.
+### Builds de diagnóstico
 
-Em **Contas**, toque em **Adicionar conta** e escaneie o QR com o celular daquela conta. Cada conta usa seu próprio banco de sessão no iPod. Alternar contas mantém as outras conexões ativas enquanto o app está aberto. Ao reabrir, o app tenta reconectar as contas vinculadas.
+`bash build-ipa.sh` gera `build/IPodProbe.ipa`, que confirma a abertura de um app nativo. `bash build-ipa.sh --qr` gera `build/IPodProbe-QR.ipa`, que recebe um QR e encerra a sessão sem vincular a conta.
 
-Cada conta mostra até 30 mensagens individuais de texto da sessão atual. A lista de mensagens fica em memória. O app ainda não carrega histórico, grupos, mídias ou notificações em segundo plano.
+Os builds usam ARM64 com alvo iOS 12.0 e assinatura ad hoc local. As variantes com Go incluem ajustes de compatibilidade com o Security.framework e com o runtime ARM64 do iOS 12.
+
+</details>

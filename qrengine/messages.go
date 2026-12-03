@@ -17,12 +17,16 @@ import (
 )
 
 type chatMessage struct {
-	ID       types.MessageID `json:"-"`
+	ID       types.MessageID `json:"id"`
+	Remote   string          `json:"-"`
 	Chat     string          `json:"chat"`
 	Peer     string          `json:"peer"`
 	Text     string          `json:"text"`
 	Time     int64           `json:"time"`
 	Outgoing bool            `json:"outgoing"`
+	Kind     string          `json:"kind,omitempty"`
+	Filename string          `json:"filename,omitempty"`
+	Media    []byte          `json:"-"`
 }
 
 func recipientNumber(input string) string {
@@ -44,56 +48,76 @@ func recipientNumber(input string) string {
 	return number
 }
 
-func (account *accountSession) recordText(client *whatsmeow.Client, message chatMessage) {
+func (account *accountSession) saveMessages(client *whatsmeow.Client, previews []chatPreview, messages []chatMessage) {
 	account.Lock()
-	defer account.Unlock()
-	if account.client != client {
+	if account.client != client || account.history == nil || account.owner == "" {
+		account.Unlock()
 		return
 	}
-	messages := account.status.Messages
-	for _, prior := range messages {
-		if message.ID != "" && prior.ID == message.ID && prior.Chat == message.Chat && prior.Outgoing == message.Outgoing {
-			return
+	store, owner, ctx := account.history, account.owner, account.context
+	account.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := store.save(ctx, owner, previews, messages); err != nil {
+		account.Lock()
+		if account.client == client {
+			account.status.HistoryError = true
 		}
+		account.Unlock()
 	}
-	const limit = 30
-	if len(messages) == limit {
-		copy(messages, messages[1:])
-		messages = messages[:limit-1]
-	}
-	account.status.Messages = append(messages, message)
 }
 
-func (account *accountSession) recordIncomingText(ctx context.Context, client *whatsmeow.Client, event *events.Message) {
-	source := event.Info.MessageSource
-	if source.IsFromMe || source.IsGroup || event.SourceWebMsg != nil || event.IsViewOnce || event.IsEdit {
-		return
+func isDirectChat(jid types.JID) bool {
+	return jid.User != "" && (jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer)
+}
+
+func canonicalChat(ctx context.Context, client *whatsmeow.Client, jid types.JID) types.JID {
+	jid = jid.ToNonAD()
+	if jid.Server == types.HiddenUserServer && client.Store.LIDs != nil {
+		if number, err := client.Store.LIDs.GetPNForLID(ctx, jid); err == nil && number.Server == types.DefaultUserServer {
+			return number.ToNonAD()
+		}
 	}
-	if source.Chat.Server != types.DefaultUserServer && source.Chat.Server != types.HiddenUserServer {
-		return
+	return jid
+}
+
+func chatLabel(chat types.JID, name string) string {
+	if name != "" {
+		return name
+	}
+	if chat.Server == types.DefaultUserServer {
+		return "+" + chat.User
+	}
+	return "Contato"
+}
+
+func convertMessage(ctx context.Context, client *whatsmeow.Client, event *events.Message) (chatMessage, bool) {
+	source := event.Info.MessageSource
+	if source.IsGroup || event.IsViewOnce || event.IsEphemeral || event.IsEdit ||
+		!isDirectChat(source.Chat) || event.Info.ID == "" || event.Info.Timestamp.Unix() <= 0 {
+		return chatMessage{}, false
 	}
 	text := event.Message.GetConversation()
 	if text == "" {
 		text = event.Message.GetExtendedTextMessage().GetText()
 	}
-	if text == "" {
-		return
-	}
-	chat := source.Chat.ToNonAD()
-	if source.SenderAlt.Server == types.DefaultUserServer {
-		chat = source.SenderAlt.ToNonAD()
-	} else if chat.Server == types.HiddenUserServer && client.Store.LIDs != nil {
-		if number, err := client.Store.LIDs.GetPNForLID(ctx, chat); err == nil && number.Server == types.DefaultUserServer {
-			chat = number.ToNonAD()
-		}
-	}
+	chat := canonicalChat(ctx, client, source.Chat)
 	peer := event.Info.PushName
-	if chat.Server == types.DefaultUserServer {
-		peer = "+" + chat.User
-	} else if peer == "" {
-		peer = "Contato"
+	alt := source.SenderAlt
+	if source.IsFromMe {
+		alt = source.RecipientAlt
+		peer = ""
 	}
-	account.recordText(client, chatMessage{ID: event.Info.ID, Chat: chat.String(), Peer: peer, Text: text, Time: event.Info.Timestamp.Unix()})
+	if alt.Server == types.DefaultUserServer {
+		chat = alt.ToNonAD()
+	}
+	result := chatMessage{ID: event.Info.ID, Remote: source.Chat.ToNonAD().String(), Chat: chat.String(),
+		Peer: chatLabel(chat, peer), Text: text, Time: event.Info.Timestamp.Unix(), Outgoing: source.IsFromMe}
+	if result.Text == "" {
+		ok := describeAttachment(&result, event.Message)
+		return result, ok
+	}
+	return result, true
 }
 
 //export NormalizeLinkRecipient
@@ -135,10 +159,12 @@ func SendLinkText(path, recipient, body *C.char) *C.char {
 	if err != nil {
 		return C.CString("Envio não confirmado. Confira no celular antes de tentar novamente.")
 	}
-	peer := "Contato"
-	if jid.Server == types.DefaultUserServer {
-		peer = "+" + jid.User
+	remote := response.Chat
+	if !isDirectChat(remote) {
+		remote = jid
 	}
-	account.recordText(client, chatMessage{ID: response.ID, Chat: jid.String(), Peer: peer, Text: text, Time: response.Timestamp.Unix(), Outgoing: true})
+	chat := canonicalChat(ctx, client, jid)
+	account.saveMessages(client, nil, []chatMessage{{ID: response.ID, Remote: remote.ToNonAD().String(),
+		Chat: chat.String(), Peer: chatLabel(chat, ""), Text: text, Time: response.Timestamp.Unix(), Outgoing: true}})
 	return nil
 }

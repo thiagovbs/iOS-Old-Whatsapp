@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <CoreImage/CoreImage.h>
 #import <QuartzCore/QuartzCore.h>
+#import <QuickLook/QuickLook.h>
 #include <stdlib.h>
 #include <string.h>
 #include "qrengine.h"
@@ -11,12 +12,15 @@ static UIColor *Color(NSUInteger rgb) {
                             blue:(rgb & 255) / 255.0 alpha:1];
 }
 
-static NSDictionary *Snapshot(NSString *path) {
-    char *raw = ReadLinkStatus((char *)path.fileSystemRepresentation);
-    if (!raw) return @{};
+static id DecodeJSON(char *raw) {
+    if (!raw) return nil;
     NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
     free(raw);
-    return [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] ?: @{};
+    return [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+}
+
+static NSDictionary *Snapshot(NSString *path) {
+    return DecodeJSON(ReadLinkStatus((char *)path.fileSystemRepresentation)) ?: @{};
 }
 
 static NSString *AccountPath(NSString *account) {
@@ -82,22 +86,34 @@ static UIImage *MenuIcon(NSUInteger index) {
     return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
-@interface RetroChatController : UIViewController <UITableViewDataSource>
+@interface RetroChatController : UIViewController <UITableViewDataSource, UITableViewDelegate,
+    UIDocumentPickerDelegate, QLPreviewControllerDataSource, QLPreviewControllerDelegate>
 @property (nonatomic, copy) NSString *accountPath;
 @property (nonatomic, copy) NSString *chat;
 @property (nonatomic, copy) NSArray<NSDictionary *> *messages;
 @property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) UITextField *draft;
 @property (nonatomic, strong) UIButton *send;
+@property (nonatomic, strong) UIButton *attach;
 @property (nonatomic, strong) NSLayoutConstraint *composerBottom;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic) BOOL sending;
+@property (nonatomic) BOOL readingHistory;
+@property (nonatomic) BOOL moreLocal;
+@property (nonatomic) int historyLimit;
+@property (nonatomic, strong) NSDate *lastHistoryRequest;
+@property (nonatomic, copy) NSString *attachmentKind;
+@property (nonatomic, strong) NSURL *previewURL;
+@property (nonatomic) BOOL downloading;
 @end
 
 @implementation RetroChatController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    self.historyLimit = 60;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Mais antigas"
+        style:UIBarButtonItemStylePlain target:self action:@selector(loadOlder)];
     self.view.backgroundColor = Color(0xECE5DD);
     self.table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.table.translatesAutoresizingMaskIntoConstraints = NO;
@@ -107,6 +123,7 @@ static UIImage *MenuIcon(NSUInteger index) {
     self.table.estimatedRowHeight = 64;
     self.table.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
     self.table.dataSource = self;
+    self.table.delegate = self;
     [self.view addSubview:self.table];
 
     self.draft = [[UITextField alloc] init];
@@ -121,7 +138,11 @@ static UIImage *MenuIcon(NSUInteger index) {
     [self.send addTarget:self action:@selector(sendMessage) forControlEvents:UIControlEventTouchUpInside];
     [self.send setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
-    UIStackView *composer = [[UIStackView alloc] initWithArrangedSubviews:@[self.draft, self.send]];
+    self.attach = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.attach setImage:MenuIcon(1) forState:UIControlStateNormal];
+    self.attach.accessibilityLabel = @"Anexar arquivo";
+    [self.attach addTarget:self action:@selector(chooseAttachment) forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *composer = [[UIStackView alloc] initWithArrangedSubviews:@[self.attach, self.draft, self.send]];
     composer.translatesAutoresizingMaskIntoConstraints = NO;
     composer.spacing = 10;
     composer.layoutMarginsRelativeArrangement = YES;
@@ -137,6 +158,7 @@ static UIImage *MenuIcon(NSUInteger index) {
         [composer.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
         [composer.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
         self.composerBottom,
+        [self.attach.widthAnchor constraintEqualToConstant:32],
         [self.draft.heightAnchor constraintGreaterThanOrEqualToConstant:36],
         [self.send.widthAnchor constraintGreaterThanOrEqualToConstant:50]
     ]];
@@ -172,18 +194,186 @@ static UIImage *MenuIcon(NSUInteger index) {
 
 - (void)refresh {
     NSDictionary *snapshot = Snapshot(self.accountPath);
-    self.send.enabled = !self.sending && [snapshot[@"state"] isEqualToString:@"connected"];
-    NSMutableArray *filtered = [NSMutableArray array];
-    for (NSDictionary *entry in snapshot[@"messages"]) {
-        if ([entry[@"chat"] isEqualToString:self.chat]) [filtered addObject:entry];
+    BOOL connected = [snapshot[@"state"] isEqualToString:@"connected"];
+    self.send.enabled = !self.sending && connected;
+    self.attach.enabled = !self.sending && connected;
+    self.navigationItem.rightBarButtonItem.enabled = self.historyLimit < 1000 &&
+        (self.moreLocal || (connected && self.messages.count > 0 &&
+                            (!self.lastHistoryRequest || [self.lastHistoryRequest timeIntervalSinceNow] < -20)));
+    if (self.readingHistory) return;
+    self.readingHistory = YES;
+    NSString *path = self.accountPath;
+    NSString *chat = self.chat;
+    int limit = self.historyLimit;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *history = DecodeJSON(ReadLinkHistory((char *)path.fileSystemRepresentation, (char *)chat.UTF8String, limit));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.readingHistory = NO;
+            if (!history || limit != self.historyLimit) return;
+            self.moreLocal = [history[@"more"] boolValue];
+            NSArray *loaded = history[@"messages"];
+            if ([self.messages isEqualToArray:loaded]) return;
+            NSIndexPath *visible = self.table.indexPathsForVisibleRows.firstObject;
+            NSDictionary *previous = self.messages.count ? self.messages.firstObject : nil;
+            NSUInteger added = previous ? [loaded indexOfObject:previous] : NSNotFound;
+            self.messages = loaded;
+            [self.table reloadData];
+            if (!loaded.count) return;
+            BOOL prepended = added != NSNotFound && added > 0 && visible;
+            NSUInteger target = prepended ? MIN(visible.row + added, loaded.count - 1) : loaded.count - 1;
+            [self.table scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:target inSection:0]
+                atScrollPosition:prepended ? UITableViewScrollPositionTop : UITableViewScrollPositionBottom animated:NO];
+        });
+    });
+}
+
+- (void)notice:(NSString *)message {
+    if (!self.view.window || self.presentedViewController) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"RetroZap"
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)chooseAttachment {
+    if (!self.attach.enabled) return;
+    [self.view endEditing:YES];
+    UIAlertController *choices = [UIAlertController alertControllerWithTitle:@"Enviar anexo" message:nil
+                                                                preferredStyle:UIAlertControllerStyleActionSheet];
+    NSDictionary *types = @{@"image": @[@"public.jpeg", @"public.png"], @"document": @[@"public.data"],
+                            @"sticker": @[@"public.data"]};
+    NSArray *options = @[@[@"Imagem JPG ou PNG", @"image"], @[@"Documento", @"document"],
+                         @[@"Figurinha WebP estática", @"sticker"]];
+    __weak typeof(self) weakSelf = self;
+    for (NSArray *option in options) {
+        [choices addAction:[UIAlertAction actionWithTitle:option[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            RetroChatController *controller = weakSelf;
+            if (!controller) return;
+            controller.attachmentKind = option[1];
+            UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+                initWithDocumentTypes:types[option[1]] inMode:UIDocumentPickerModeImport];
+            picker.delegate = controller;
+            [controller presentViewController:picker animated:YES completion:nil];
+        }]];
     }
-    if ([self.messages isEqualToArray:filtered]) return;
-    self.messages = filtered;
-    [self.table reloadData];
-    if (filtered.count) {
-        [self.table scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:filtered.count - 1 inSection:0]
-                        atScrollPosition:UITableViewScrollPositionBottom animated:NO];
+    [choices addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    choices.popoverPresentationController.sourceView = self.attach;
+    choices.popoverPresentationController.sourceRect = self.attach.bounds;
+    [self presentViewController:choices animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *file = urls.firstObject;
+    NSString *kind = self.attachmentKind;
+    self.attachmentKind = nil;
+    if (!file || !kind || self.sending) return;
+    self.sending = YES;
+    self.send.enabled = NO;
+    self.attach.enabled = NO;
+    self.navigationItem.prompt = @"Enviando anexo…";
+    NSString *path = self.accountPath;
+    NSString *chat = self.chat;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL access = [file startAccessingSecurityScopedResource];
+        char *raw = SendLinkAttachment((char *)path.fileSystemRepresentation, (char *)chat.UTF8String,
+                                       (char *)file.fileSystemRepresentation, (char *)kind.UTF8String);
+        if (access) [file stopAccessingSecurityScopedResource];
+        NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
+        free(raw);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.sending = NO;
+            self.navigationItem.prompt = nil;
+            if (error) [self notice:error];
+            [self refresh];
+        });
+    });
+}
+
+- (NSInteger)numberOfPreviewItemsInPreviewController:(QLPreviewController *)controller {
+    return self.previewURL ? 1 : 0;
+}
+
+- (id<QLPreviewItem>)previewController:(QLPreviewController *)controller previewItemAtIndex:(NSInteger)index {
+    return self.previewURL;
+}
+
+- (void)discardPreview {
+    NSURL *folder = [self.previewURL URLByDeletingLastPathComponent];
+    if ([folder.lastPathComponent hasPrefix:@"retrozap-media-"]) {
+        [[NSFileManager defaultManager] removeItemAtURL:folder error:NULL];
     }
+    self.previewURL = nil;
+}
+
+- (void)previewControllerDidDismiss:(QLPreviewController *)controller { [self discardPreview]; }
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *entry = self.messages[indexPath.row];
+    if (![entry[@"kind"] length] || self.downloading) return;
+    [self.view endEditing:YES];
+    self.downloading = YES;
+    self.navigationItem.prompt = @"Baixando anexo…";
+    NSString *path = self.accountPath;
+    NSString *chat = self.chat;
+    NSString *idValue = entry[@"id"];
+    NSURL *cache = [[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask] firstObject];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        char *file = NULL;
+        char *raw = cache ? DownloadLinkAttachment((char *)path.fileSystemRepresentation, (char *)chat.UTF8String,
+                    (char *)idValue.UTF8String, (char *)cache.fileSystemRepresentation, &file) : NULL;
+        NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
+        NSURL *preview = file ? [NSURL fileURLWithPath:[NSString stringWithUTF8String:file]] : nil;
+        free(raw);
+        free(file);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.downloading = NO;
+            self.navigationItem.prompt = nil;
+            if (!preview) { [self notice:error ?: @"Não foi possível abrir o anexo."]; return; }
+            self.previewURL = preview;
+            if (!self.view.window || self.presentedViewController) { [self discardPreview]; return; }
+            if ([QLPreviewController canPreviewItem:preview]) {
+                QLPreviewController *viewer = [[QLPreviewController alloc] init];
+                viewer.dataSource = self;
+                viewer.delegate = self;
+                [self presentViewController:viewer animated:YES completion:nil];
+            } else {
+                UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[preview] applicationActivities:nil];
+                share.popoverPresentationController.sourceView = self.view;
+                share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+                __weak typeof(self) weakSelf = self;
+                share.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *error) {
+                    [weakSelf discardPreview];
+                };
+                [self presentViewController:share animated:YES completion:nil];
+            }
+        });
+    });
+}
+
+- (void)loadOlder {
+    self.historyLimit = MIN(1000, self.historyLimit + 50);
+    if (self.moreLocal) {
+        [self refresh];
+        return;
+    }
+    self.lastHistoryRequest = [NSDate date];
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+    self.navigationItem.prompt = @"Solicitando histórico ao celular…";
+    NSString *path = self.accountPath;
+    NSString *chat = self.chat;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        char *raw = RequestLinkHistory((char *)path.fileSystemRepresentation, (char *)chat.UTF8String);
+        NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
+        free(raw);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.navigationItem.prompt = error ?: @"Pedido enviado ao celular";
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                self.navigationItem.prompt = nil;
+            });
+            [self refresh];
+        });
+    });
 }
 
 - (void)sendMessage {
@@ -218,11 +408,12 @@ static UIImage *MenuIcon(NSUInteger index) {
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSDictionary *entry = self.messages[indexPath.row];
     BOOL outgoing = [entry[@"outgoing"] boolValue];
+    BOOL attachment = [entry[@"kind"] length] > 0;
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.selectionStyle = attachment ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
     cell.backgroundColor = [UIColor clearColor];
     UILabel *body = [[UILabel alloc] init];
-    body.text = entry[@"text"];
+    body.text = attachment ? [entry[@"text"] stringByAppendingString:@"\nToque para abrir"] : entry[@"text"];
     body.numberOfLines = 0;
     body.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     UILabel *time = [[UILabel alloc] init];
@@ -272,6 +463,8 @@ static UIImage *MenuIcon(NSUInteger index) {
 @property (nonatomic, copy) NSString *renderedQR;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *paths;
 @property (nonatomic) BOOL showingAccounts;
+@property (nonatomic, copy) NSArray<NSDictionary *> *storedChats;
+@property (nonatomic) BOOL readingChats;
 @end
 
 @implementation RetroHomeController
@@ -306,7 +499,7 @@ static UIImage *MenuIcon(NSUInteger index) {
     self.table.delegate = self;
     [self.view addSubview:self.table];
     self.hint = [[UILabel alloc] init];
-    self.hint.text = @"Toque em Nova para iniciar uma conversa.";
+    self.hint.text = @"Aguardando histórico do celular. Toque em Nova para iniciar uma conversa.";
     self.hint.textColor = Color(0x52615E);
     self.hint.textAlignment = NSTextAlignmentCenter;
     self.hint.numberOfLines = 0;
@@ -406,6 +599,7 @@ static UIImage *MenuIcon(NSUInteger index) {
 
 - (void)openAccount:(NSString *)account {
     self.activeID = account;
+    self.storedChats = nil;
     self.activePath = [self pathForAccount:account];
     [[NSUserDefaults standardUserDefaults] setObject:account forKey:@"RetroZapActiveAccount"];
     [self connectActive];
@@ -471,19 +665,20 @@ static UIImage *MenuIcon(NSUInteger index) {
                 break;
             }
         }
-        NSMutableSet *seen = [NSMutableSet set];
-        for (NSDictionary *message in [snapshot[@"messages"] reverseObjectEnumerator]) {
-            NSString *chat = message[@"chat"];
-            if (!chat.length || [seen containsObject:chat]) continue;
-            [seen addObject:chat];
-            [rows addObject:@{@"chat": chat, @"title": message[@"peer"],
-                              @"subtitle": message[@"text"], @"time": MessageTime(message[@"time"])}];
+        [self requestChatPreviews];
+        for (NSDictionary *message in self.storedChats) {
+            NSString *subtitle = [message[@"text"] length] ? message[@"text"] : @"Abra para ver a conversa";
+            [rows addObject:@{@"chat": message[@"chat"], @"title": message[@"peer"],
+                              @"subtitle": subtitle, @"time": MessageTime(message[@"time"])}];
         }
     }
     BOOL needsLink = !self.showingAccounts && rows.count == 0 && ![state isEqualToString:@"connected"];
     self.linkPanel.hidden = !needsLink;
     self.table.hidden = needsLink;
     self.hint.hidden = rows.count > 0 || self.showingAccounts;
+    self.hint.text = [snapshot[@"history_error"] boolValue]
+        ? @"Não foi possível salvar parte do histórico."
+        : @"Aguardando histórico do celular. Toque em Nova para iniciar uma conversa.";
     self.linkStatus.text = self.activePath ? ConnectionText(state) : @"Armazenamento indisponível.";
     self.connect.hidden = [snapshot[@"busy"] boolValue];
     NSString *code = needsLink ? snapshot[@"qr"] : nil;
@@ -509,6 +704,19 @@ static UIImage *MenuIcon(NSUInteger index) {
         self.rows = rows;
         [self.table reloadData];
     }
+}
+
+- (void)requestChatPreviews {
+    if (self.readingChats || !self.activePath) return;
+    self.readingChats = YES;
+    NSString *path = self.activePath;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSArray *chats = DecodeJSON(ReadLinkChats((char *)path.fileSystemRepresentation));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.readingChats = NO;
+            if ([self.activePath isEqualToString:path]) self.storedChats = chats;
+        });
+    });
 }
 
 - (void)newChat {

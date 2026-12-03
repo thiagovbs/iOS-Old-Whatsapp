@@ -6,6 +6,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.53
 	go.mau.fi/util v0.11.1
 	go.mau.fi/whatsmeow v0.0.0-20261202155347-f9f3b1a41006
+	golang.org/x/image v0.48.0
 	google.golang.org/protobuf v1.36.12
 )
 

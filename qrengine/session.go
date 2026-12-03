@@ -34,10 +34,10 @@ func openSession(ctx context.Context, path string) (*sqlstore.Container, *store.
 }
 
 type linkStatus struct {
-	State    string        `json:"state"`
-	QR       string        `json:"qr,omitempty"`
-	Busy     bool          `json:"busy"`
-	Messages []chatMessage `json:"messages,omitempty"`
+	State        string `json:"state"`
+	QR           string `json:"qr,omitempty"`
+	Busy         bool   `json:"busy"`
+	HistoryError bool   `json:"history_error,omitempty"`
 }
 
 type accountSession struct {
@@ -45,6 +45,8 @@ type accountSession struct {
 	status  linkStatus
 	client  *whatsmeow.Client
 	context context.Context
+	history *historyStore
+	owner   string
 }
 
 var accounts sync.Map
@@ -54,7 +56,7 @@ func (account *accountSession) setStatus(state, qr string) {
 	account.status.State = state
 	account.status.QR = qr
 	if state == "logged_out" {
-		account.status.Messages = nil
+		account.owner = ""
 	}
 	account.Unlock()
 }
@@ -81,9 +83,26 @@ func (account *accountSession) run(path string) {
 	}
 	defer container.Close()
 
+	account.Lock()
+	history := account.history
+	account.Unlock()
+	if history == nil {
+		storageCtx, stopStorage := context.WithTimeout(ctx, 15*time.Second)
+		history, err = openHistory(storageCtx, path)
+		stopStorage()
+		if err != nil {
+			account.setStatus("storage_error", "")
+			return
+		}
+	}
 	client := whatsmeow.NewClient(device, waLog.Noop)
 	defer client.Disconnect()
 	account.Lock()
+	account.history = history
+	account.owner = ""
+	if device.ID != nil {
+		account.owner = device.ID.String()
+	}
 	account.client = client
 	account.context = ctx
 	account.Unlock()
@@ -102,7 +121,17 @@ func (account *accountSession) run(path string) {
 	client.AddEventHandler(func(event any) {
 		switch value := event.(type) {
 		case *events.Message:
-			account.recordIncomingText(ctx, client, value)
+			if message, ok := convertMessage(ctx, client, value); ok {
+				account.saveMessages(client, nil, []chatMessage{message})
+			}
+		case *events.HistorySync:
+			account.importHistory(ctx, client, value)
+		case *events.PairSuccess:
+			account.Lock()
+			if account.client == client {
+				account.owner = value.ID.String()
+			}
+			account.Unlock()
 		case *events.Connected:
 			select {
 			case connected <- struct{}{}:
@@ -190,6 +219,7 @@ func StartLinkSession(path *C.char) {
 	account.status.State = "connecting"
 	account.status.QR = ""
 	account.status.Busy = true
+	account.status.HistoryError = false
 	go account.run(key)
 }
 

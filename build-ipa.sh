@@ -25,12 +25,12 @@ if [[ "$mode" == "--qr" || "$mode" == "--link" ]]; then
         output="$root/build/IPodProbe-Link.ipa"
         plutil -replace CFBundleIdentifier -string local.ipod.nativeprobe.link "$app/Info.plist"
         plutil -replace CFBundleDisplayName -string RetroZap "$app/Info.plist"
-        plutil -replace CFBundleVersion -string 4 "$app/Info.plist"
-        plutil -replace CFBundleShortVersionString -string 0.3.0 "$app/Info.plist"
+        plutil -replace CFBundleVersion -string 5 "$app/Info.plist"
+        plutil -replace CFBundleShortVersionString -string 0.4.0 "$app/Info.plist"
         plutil -insert CFBundleIcons -xml '<dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array></dict></dict>' "$app/Info.plist"
         sips -z 120 120 "$root/RetroZap-icon.png" --out "$app/AppIcon60x60@2x.png" >/dev/null
         sips -z 180 180 "$root/RetroZap-icon.png" --out "$app/AppIcon60x60@3x.png" >/dev/null
-        extra=(-DIPOD_LINK_CLIENT "$root/LinkViewController.m")
+        extra=(-DIPOD_LINK_CLIENT "$root/LinkViewController.m" -framework QuickLook)
         go_flags=(-tags ipod_link)
     else
         output="$root/build/IPodProbe-QR.ipa"
