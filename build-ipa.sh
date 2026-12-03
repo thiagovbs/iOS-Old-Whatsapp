@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$(uname -s)" != Darwin ]]; then
+    echo "Este build requer macOS com o SDK iPhoneOS do Xcode." >&2
+    exit 1
+fi
+
+root="$(cd "$(dirname "$0")" && pwd)"
+sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/ipod-probe.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+app="$stage/Payload/IPodProbe.app"
+output="$root/build/IPodProbe.ipa"
+extra=()
+
+mkdir -p "$app" "$root/build"
+plutil -lint "$root/Info.plist"
+cp "$root/Info.plist" "$app/Info.plist"
+
+if [[ "${1:-}" == "--qr" ]]; then
+    output="$root/build/IPodProbe-QR.ipa"
+    plutil -replace CFBundleIdentifier -string local.ipod.nativeprobe.qr "$app/Info.plist"
+    plutil -replace CFBundleDisplayName -string 'Teste QR' "$app/Info.plist"
+    (
+        cd "$root/qrengine"
+        GOOS=ios GOARCH=arm64 CGO_ENABLED=1 \
+            CC="$(xcrun --sdk iphoneos --find clang)" \
+            CGO_CFLAGS="-miphoneos-version-min=12.0 -isysroot \"$sdk\"" \
+            CGO_LDFLAGS="-miphoneos-version-min=12.0 -isysroot \"$sdk\"" \
+            go build -mod=readonly -buildmode=c-archive -o "$stage/qrengine.a" .
+    )
+    extra=(-DIPOD_QR_PROBE -I "$stage" "$stage/qrengine.a"
+           -framework CoreImage -framework QuartzCore -framework CoreFoundation
+           -framework Security -lresolv)
+fi
+
+xcrun --sdk iphoneos clang \
+    -target arm64-apple-ios12.0 -isysroot "$sdk" \
+    -fobjc-arc -Wall -Wextra -framework UIKit -framework Foundation \
+    "$root/main.m" ${extra[@]+"${extra[@]}"} -o "$app/IPodProbe"
+
+codesign --force --sign - --digest-algorithm=sha1,sha256 "$app"
+codesign --verify --strict "$app"
+xcrun lipo -verify_arch arm64 "$app/IPodProbe"
+minimum="$(xcrun otool -l "$app/IPodProbe" | awk '
+    $1 == "cmd" { command = $2 }
+    command == "LC_BUILD_VERSION" && $1 == "minos" { print $2 }
+    command == "LC_VERSION_MIN_IPHONEOS" && $1 == "version" { print $2 }
+')"
+case "$minimum" in
+    12.0|12.0.0) ;;
+    *) echo "Versão mínima inesperada no binário: $minimum" >&2; exit 1 ;;
+esac
+
+ditto -c -k --keepParent "$stage/Payload" "$stage/IPodProbe.ipa"
+unzip -tq "$stage/IPodProbe.ipa"
+mv -f "$stage/IPodProbe.ipa" "$output"
+printf '%s\n' "$output"
