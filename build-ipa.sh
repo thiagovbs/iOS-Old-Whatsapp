@@ -25,8 +25,8 @@ if [[ "$mode" == "--qr" || "$mode" == "--link" ]]; then
         output="$root/build/IPodProbe-Link.ipa"
         plutil -replace CFBundleIdentifier -string local.ipod.nativeprobe.link "$app/Info.plist"
         plutil -replace CFBundleDisplayName -string 'Vincular iPod' "$app/Info.plist"
-        plutil -replace CFBundleVersion -string 2 "$app/Info.plist"
-        plutil -replace CFBundleShortVersionString -string 0.2.0 "$app/Info.plist"
+        plutil -replace CFBundleVersion -string 3 "$app/Info.plist"
+        plutil -replace CFBundleShortVersionString -string 0.2.1 "$app/Info.plist"
         extra=(-DIPOD_LINK_CLIENT "$root/LinkViewController.m")
         go_flags=(-tags ipod_link)
     else
@@ -37,11 +37,16 @@ if [[ "$mode" == "--qr" || "$mode" == "--link" ]]; then
     fi
     (
         cd "$root/qrengine"
+        ditto "$(go env GOROOT)" "$stage/go"
+        assembly="$stage/go/src/runtime/asm_arm64.s"
+        awk -f "$root/ios12-procyield.awk" "$assembly" > "$assembly.new"
+        mv "$assembly.new" "$assembly"
+        export GOROOT="$stage/go" GOTOOLCHAIN=local
         GOOS=ios GOARCH=arm64 CGO_ENABLED=1 \
             CC="$(xcrun --sdk iphoneos --find clang)" \
             CGO_CFLAGS="-target arm64-apple-ios12.0 -isysroot \"$sdk\"" \
             CGO_LDFLAGS="-target arm64-apple-ios12.0 -isysroot \"$sdk\"" \
-            go build -mod=readonly -buildmode=c-archive ${go_flags[@]+"${go_flags[@]}"} -o "$stage/qrengine.a" .
+            "$GOROOT/bin/go" build -mod=readonly -buildmode=c-archive ${go_flags[@]+"${go_flags[@]}"} -o "$stage/qrengine.a" .
     )
     extra+=(-I "$stage" "$root/security_ios12.c" "$stage/qrengine.a"
            -framework CoreImage -framework CoreGraphics -framework QuartzCore -framework CoreFoundation
@@ -57,6 +62,12 @@ if [[ "$mode" == "--qr" || "$mode" == "--link" ]]; then
     imports="$(xcrun nm -u "$app/IPodProbe")"
     if grep -Eq '(^|[[:space:]])_SecTrustCopyCertificateChain([[:space:]]|$)' <<< "$imports"; then
         echo "O executável ainda importa SecTrustCopyCertificateChain do sistema." >&2
+        exit 1
+    fi
+    spin="$(GOROOT="$stage/go" GOTOOLCHAIN=local "$stage/go/bin/go" tool objdump \
+        -s 'runtime\.procyieldAsm' "$app/IPodProbe")"
+    if [[ -z "$spin" ]] || grep -Eqi 'CNTVCT_EL0|CNTFRQ_EL0|d53be0[0-5][0-9a-f]' <<< "$spin"; then
+        echo "Não foi possível validar a rotina de espera do Go para iOS 12." >&2
         exit 1
     fi
 fi

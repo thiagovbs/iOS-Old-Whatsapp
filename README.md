@@ -28,6 +28,8 @@ O arquivo gerado é `build/IPodProbe-QR.ipa`. Abra **Teste QR** ao lado de **Tes
 
 O build QR fornece uma implementação local de `SecTrustCopyCertificateChain` para o iOS 12. Ela só lê a cadeia que o sistema já avaliou. O build falha se o executável continuar importando esse símbolo do sistema.
 
+As variantes `--qr` e `--link` usam uma cópia temporária do Go para corrigir a rotina ARM64 de espera que causava `SIGILL` no iPod. O script verifica a rotina no executável final.
+
 ## Vincular uma conta de teste
 
 No Mac com Xcode e Go 1.26 ou posterior, execute:
