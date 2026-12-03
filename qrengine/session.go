@@ -40,27 +40,32 @@ type linkStatus struct {
 	Messages []chatMessage `json:"messages,omitempty"`
 }
 
-var linkSession struct {
+type accountSession struct {
 	sync.Mutex
 	status  linkStatus
 	client  *whatsmeow.Client
 	context context.Context
 }
 
-func setLinkStatus(state, qr string) {
-	linkSession.Lock()
-	linkSession.status.State = state
-	linkSession.status.QR = qr
-	linkSession.Unlock()
+var accounts sync.Map
+
+func (account *accountSession) setStatus(state, qr string) {
+	account.Lock()
+	account.status.State = state
+	account.status.QR = qr
+	if state == "logged_out" {
+		account.status.Messages = nil
+	}
+	account.Unlock()
 }
 
-func runLinkSession(path string) {
+func (account *accountSession) run(path string) {
 	defer func() {
-		linkSession.Lock()
-		linkSession.status.Busy = false
-		linkSession.client = nil
-		linkSession.context = nil
-		linkSession.Unlock()
+		account.Lock()
+		account.status.Busy = false
+		account.client = nil
+		account.context = nil
+		account.Unlock()
 	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -71,22 +76,22 @@ func runLinkSession(path string) {
 	container, device, err := openSession(openCtx, path)
 	stopOpen()
 	if err != nil {
-		setLinkStatus("storage_error", "")
+		account.setStatus("storage_error", "")
 		return
 	}
 	defer container.Close()
 
 	client := whatsmeow.NewClient(device, waLog.Noop)
 	defer client.Disconnect()
-	linkSession.Lock()
-	linkSession.client = client
-	linkSession.context = ctx
-	linkSession.Unlock()
+	account.Lock()
+	account.client = client
+	account.context = ctx
+	account.Unlock()
 	var codes <-chan whatsmeow.QRChannelItem
 	if device.ID == nil {
 		codes, err = client.GetQRChannel(ctx)
 		if err != nil {
-			setLinkStatus("pairing_error", "")
+			account.setStatus("pairing_error", "")
 			return
 		}
 	}
@@ -97,7 +102,7 @@ func runLinkSession(path string) {
 	client.AddEventHandler(func(event any) {
 		switch value := event.(type) {
 		case *events.Message:
-			recordIncomingText(client, value)
+			account.recordIncomingText(ctx, client, value)
 		case *events.Connected:
 			select {
 			case connected <- struct{}{}:
@@ -125,7 +130,7 @@ func runLinkSession(path string) {
 
 	linked := device.ID != nil
 	if err := client.ConnectContext(ctx); err != nil {
-		setLinkStatus("connection_error", "")
+		account.setStatus("connection_error", "")
 		return
 	}
 
@@ -135,29 +140,29 @@ func runLinkSession(path string) {
 			linked = true
 			codes = nil
 			timer.Stop()
-			setLinkStatus("connected", "")
+			account.setStatus("connected", "")
 		case <-disconnected:
 			if linked {
-				setLinkStatus("reconnecting", "")
+				account.setStatus("reconnecting", "")
 			}
 		case state := <-failed:
-			setLinkStatus(state, "")
+			account.setStatus(state, "")
 			return
 		case <-ctx.Done():
-			setLinkStatus("expired", "")
+			account.setStatus("expired", "")
 			return
 		case code, ok := <-codes:
 			if !ok {
-				setLinkStatus("expired", "")
+				account.setStatus("expired", "")
 				return
 			}
 			switch code.Event {
 			case whatsmeow.QRChannelEventCode:
-				setLinkStatus("qr", code.Code)
+				account.setStatus("qr", code.Code)
 			case whatsmeow.QRChannelSuccess.Event:
 				linked = true
 				codes = nil
-				setLinkStatus("linking", "")
+				account.setStatus("linking", "")
 			default:
 				state := "pairing_error"
 				if code.Event == whatsmeow.QRChannelTimeout.Event {
@@ -165,7 +170,7 @@ func runLinkSession(path string) {
 				} else if code.Event == whatsmeow.QRChannelClientOutdated.Event {
 					state = "outdated"
 				}
-				setLinkStatus(state, "")
+				account.setStatus(state, "")
 				return
 			}
 		}
@@ -174,19 +179,29 @@ func runLinkSession(path string) {
 
 //export StartLinkSession
 func StartLinkSession(path *C.char) {
-	linkSession.Lock()
-	defer linkSession.Unlock()
-	if linkSession.status.Busy {
+	key := C.GoString(path)
+	value, _ := accounts.LoadOrStore(key, &accountSession{})
+	account := value.(*accountSession)
+	account.Lock()
+	defer account.Unlock()
+	if account.status.Busy {
 		return
 	}
-	linkSession.status = linkStatus{State: "connecting", Busy: true}
-	go runLinkSession(C.GoString(path))
+	account.status.State = "connecting"
+	account.status.QR = ""
+	account.status.Busy = true
+	go account.run(key)
 }
 
 //export ReadLinkStatus
-func ReadLinkStatus() *C.char {
-	linkSession.Lock()
-	defer linkSession.Unlock()
-	data, _ := json.Marshal(linkSession.status)
+func ReadLinkStatus(path *C.char) *C.char {
+	value, ok := accounts.Load(C.GoString(path))
+	if !ok {
+		return nil
+	}
+	account := value.(*accountSession)
+	account.Lock()
+	defer account.Unlock()
+	data, _ := json.Marshal(account.status)
 	return C.CString(string(data))
 }

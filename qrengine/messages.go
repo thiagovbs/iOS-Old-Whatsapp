@@ -18,8 +18,10 @@ import (
 
 type chatMessage struct {
 	ID       types.MessageID `json:"-"`
+	Chat     string          `json:"chat"`
 	Peer     string          `json:"peer"`
 	Text     string          `json:"text"`
+	Time     int64           `json:"time"`
 	Outgoing bool            `json:"outgoing"`
 }
 
@@ -42,15 +44,15 @@ func recipientNumber(input string) string {
 	return number
 }
 
-func recordText(client *whatsmeow.Client, message chatMessage) {
-	linkSession.Lock()
-	defer linkSession.Unlock()
-	if linkSession.client != client {
+func (account *accountSession) recordText(client *whatsmeow.Client, message chatMessage) {
+	account.Lock()
+	defer account.Unlock()
+	if account.client != client {
 		return
 	}
-	messages := linkSession.status.Messages
+	messages := account.status.Messages
 	for _, prior := range messages {
-		if message.ID != "" && prior.ID == message.ID && prior.Peer == message.Peer && prior.Outgoing == message.Outgoing {
+		if message.ID != "" && prior.ID == message.ID && prior.Chat == message.Chat && prior.Outgoing == message.Outgoing {
 			return
 		}
 	}
@@ -59,10 +61,10 @@ func recordText(client *whatsmeow.Client, message chatMessage) {
 		copy(messages, messages[1:])
 		messages = messages[:limit-1]
 	}
-	linkSession.status.Messages = append(messages, message)
+	account.status.Messages = append(messages, message)
 }
 
-func recordIncomingText(client *whatsmeow.Client, event *events.Message) {
+func (account *accountSession) recordIncomingText(ctx context.Context, client *whatsmeow.Client, event *events.Message) {
 	source := event.Info.MessageSource
 	if source.IsFromMe || source.IsGroup || event.SourceWebMsg != nil || event.IsViewOnce || event.IsEdit {
 		return
@@ -77,40 +79,66 @@ func recordIncomingText(client *whatsmeow.Client, event *events.Message) {
 	if text == "" {
 		return
 	}
+	chat := source.Chat.ToNonAD()
+	if source.SenderAlt.Server == types.DefaultUserServer {
+		chat = source.SenderAlt.ToNonAD()
+	} else if chat.Server == types.HiddenUserServer && client.Store.LIDs != nil {
+		if number, err := client.Store.LIDs.GetPNForLID(ctx, chat); err == nil && number.Server == types.DefaultUserServer {
+			chat = number.ToNonAD()
+		}
+	}
 	peer := event.Info.PushName
-	if source.Sender.Server == types.DefaultUserServer {
-		peer = "+" + source.Sender.User
+	if chat.Server == types.DefaultUserServer {
+		peer = "+" + chat.User
 	} else if peer == "" {
 		peer = "Contato"
 	}
-	recordText(client, chatMessage{ID: event.Info.ID, Peer: peer, Text: text})
+	account.recordText(client, chatMessage{ID: event.Info.ID, Chat: chat.String(), Peer: peer, Text: text, Time: event.Info.Timestamp.Unix()})
+}
+
+//export NormalizeLinkRecipient
+func NormalizeLinkRecipient(recipient *C.char) *C.char {
+	number := recipientNumber(C.GoString(recipient))
+	if number == "" {
+		return nil
+	}
+	return C.CString(types.NewJID(number, types.DefaultUserServer).String())
 }
 
 //export SendLinkText
-func SendLinkText(recipient, body *C.char) *C.char {
-	number := recipientNumber(C.GoString(recipient))
-	if number == "" {
-		return C.CString("Digite o número com código do país e DDD.")
+func SendLinkText(path, recipient, body *C.char) *C.char {
+	jid, err := types.ParseJID(C.GoString(recipient))
+	if err != nil || jid.User == "" || jid.Device != 0 ||
+		(jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer) {
+		return C.CString("Destinatário inválido.")
 	}
 	text := strings.TrimSpace(C.GoString(body))
 	if text == "" || len(text) > 4096 {
 		return C.CString("Digite uma mensagem de texto curta.")
 	}
-	linkSession.Lock()
-	client := linkSession.client
-	ctx := linkSession.context
-	linkSession.Unlock()
+	value, ok := accounts.Load(C.GoString(path))
+	if !ok {
+		return C.CString("Aguarde a conexão com o WhatsApp.")
+	}
+	account := value.(*accountSession)
+	account.Lock()
+	client := account.client
+	ctx := account.context
+	account.Unlock()
 	if client == nil || !client.IsLoggedIn() {
 		return C.CString("Aguarde a conexão com o WhatsApp.")
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	jid := types.NewJID(number, types.DefaultUserServer)
 	response, err := client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(text)})
 	if err != nil {
 		return C.CString("Envio não confirmado. Confira no celular antes de tentar novamente.")
 	}
-	recordText(client, chatMessage{ID: response.ID, Peer: "+" + number, Text: text, Outgoing: true})
+	peer := "Contato"
+	if jid.Server == types.DefaultUserServer {
+		peer = "+" + jid.User
+	}
+	account.recordText(client, chatMessage{ID: response.ID, Chat: jid.String(), Peer: peer, Text: text, Time: response.Timestamp.Unix(), Outgoing: true})
 	return nil
 }

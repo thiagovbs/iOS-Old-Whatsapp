@@ -5,239 +5,586 @@
 #include <string.h>
 #include "qrengine.h"
 
-@interface LinkViewController : UIViewController
-@property (nonatomic, strong) UILabel *status;
-@property (nonatomic, strong) UIImageView *codeView;
-@property (nonatomic, strong) UIButton *retry;
-@property (nonatomic, strong) NSTimer *pollTimer;
-@property (nonatomic, copy) NSString *shownCode;
-@property (nonatomic, strong) UIStackView *pairingPanel;
-@property (nonatomic, strong) UIStackView *chatPanel;
-@property (nonatomic, strong) UITextField *recipient;
+static UIColor *Color(NSUInteger rgb) {
+    return [UIColor colorWithRed:((rgb >> 16) & 255) / 255.0
+                           green:((rgb >> 8) & 255) / 255.0
+                            blue:(rgb & 255) / 255.0 alpha:1];
+}
+
+static NSDictionary *Snapshot(NSString *path) {
+    char *raw = ReadLinkStatus((char *)path.fileSystemRepresentation);
+    if (!raw) return @{};
+    NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
+    free(raw);
+    return [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] ?: @{};
+}
+
+static NSString *AccountPath(NSString *account) {
+    NSFileManager *files = [NSFileManager defaultManager];
+    NSURL *support = [[files URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask] firstObject];
+    NSURL *root = [support URLByAppendingPathComponent:@"LinkedSession" isDirectory:YES];
+    NSURL *folder = [account isEqualToString:@"principal"] ? root : [root URLByAppendingPathComponent:account isDirectory:YES];
+    NSDictionary *attributes = @{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication,
+                                 NSFilePosixPermissions: @0700};
+    if (!folder || ![files createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:attributes error:NULL] ||
+        ![root setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL]) return nil;
+    return [folder URLByAppendingPathComponent:@"session.sqlite"].path;
+}
+
+static NSString *ConnectionText(NSString *state) {
+    return @{
+        @"connecting": @"Conectando…", @"qr": @"Escaneie pelo menu Aparelhos conectados.",
+        @"linking": @"Concluindo vinculação…", @"connected": @"Conectado",
+        @"reconnecting": @"Reconectando…", @"logged_out": @"A sessão foi encerrada.",
+        @"outdated": @"Versão recusada pelo WhatsApp.", @"expired": @"O código expirou.",
+        @"storage_error": @"Não foi possível abrir a sessão local.",
+        @"connection_error": @"Não foi possível conectar.",
+        @"pairing_error": @"Não foi possível vincular a conta."
+    }[state ?: @""] ?: @"Toque em Conectar para começar.";
+}
+
+static NSString *MessageTime(NSNumber *timestamp) {
+    if (timestamp.doubleValue <= 0) return @"";
+    static NSDateFormatter *formatter;
+    if (!formatter) {
+        formatter = [[NSDateFormatter alloc] init];
+        formatter.timeStyle = NSDateFormatterShortStyle;
+    }
+    return [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:timestamp.doubleValue]];
+}
+
+static UIImage *MenuIcon(NSUInteger index) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(24, 24), NO, 0);
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    path.lineWidth = 1.8;
+    path.lineJoinStyle = kCGLineJoinRound;
+    path.lineCapStyle = kCGLineCapRound;
+    if (index == 0) {
+        [path appendPath:[UIBezierPath bezierPathWithRoundedRect:CGRectMake(3, 4, 18, 13) cornerRadius:3]];
+        [path moveToPoint:CGPointMake(7, 17)];
+        [path addLineToPoint:CGPointMake(7, 21)];
+        [path addLineToPoint:CGPointMake(12, 17)];
+    } else if (index == 1) {
+        [path appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(3, 3, 18, 18)]];
+        [path moveToPoint:CGPointMake(8, 12)];
+        [path addLineToPoint:CGPointMake(16, 12)];
+        [path moveToPoint:CGPointMake(12, 8)];
+        [path addLineToPoint:CGPointMake(12, 16)];
+    } else {
+        [path appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(8, 4, 8, 8)]];
+        [path moveToPoint:CGPointMake(4, 21)];
+        [path addQuadCurveToPoint:CGPointMake(20, 21) controlPoint:CGPointMake(12, 8)];
+    }
+    [[UIColor blackColor] setStroke];
+    [path stroke];
+    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+@interface RetroChatController : UIViewController <UITableViewDataSource>
+@property (nonatomic, copy) NSString *accountPath;
+@property (nonatomic, copy) NSString *chat;
+@property (nonatomic, copy) NSArray<NSDictionary *> *messages;
+@property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) UITextField *draft;
-@property (nonatomic, strong) UITextView *transcript;
-@property (nonatomic, strong) UILabel *sendStatus;
-@property (nonatomic, strong) UIButton *sendButton;
+@property (nonatomic, strong) UIButton *send;
+@property (nonatomic, strong) NSLayoutConstraint *composerBottom;
+@property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic) BOOL sending;
 @end
 
-@implementation LinkViewController
+@implementation RetroChatController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor whiteColor];
-    self.status = [[UILabel alloc] init];
-    self.status.numberOfLines = 0;
-    self.status.textAlignment = NSTextAlignmentCenter;
-    self.status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    self.view.backgroundColor = Color(0xECE5DD);
+    self.table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    self.table.translatesAutoresizingMaskIntoConstraints = NO;
+    self.table.backgroundColor = self.view.backgroundColor;
+    self.table.separatorStyle = UITableViewCellSeparatorStyleNone;
+    self.table.rowHeight = UITableViewAutomaticDimension;
+    self.table.estimatedRowHeight = 64;
+    self.table.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+    self.table.dataSource = self;
+    [self.view addSubview:self.table];
 
-    self.codeView = [[UIImageView alloc] init];
-    self.codeView.contentMode = UIViewContentModeScaleAspectFit;
-    self.codeView.layer.magnificationFilter = kCAFilterNearest;
-    self.codeView.layer.minificationFilter = kCAFilterNearest;
-    self.codeView.hidden = YES;
-    [self.codeView.widthAnchor constraintEqualToConstant:246].active = YES;
-    NSLayoutConstraint *square = [self.codeView.heightAnchor constraintEqualToAnchor:self.codeView.widthAnchor];
-    square.priority = UILayoutPriorityRequired - 1;
-    square.active = YES;
-
-    self.retry = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.retry setTitle:@"Tentar novamente" forState:UIControlStateNormal];
-    [self.retry addTarget:self action:@selector(startSession) forControlEvents:UIControlEventTouchUpInside];
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[self.status, self.codeView, self.retry]];
-    self.pairingPanel = stack;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.alignment = UIStackViewAlignmentCenter;
-    stack.spacing = 16;
-    [self.view addSubview:stack];
-    UILayoutGuide *safeArea = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [stack.leadingAnchor constraintEqualToAnchor:safeArea.leadingAnchor constant:14],
-        [stack.trailingAnchor constraintEqualToAnchor:safeArea.trailingAnchor constant:-14],
-        [stack.centerYAnchor constraintEqualToAnchor:safeArea.centerYAnchor],
-        [self.status.widthAnchor constraintLessThanOrEqualToAnchor:stack.widthAnchor]
-    ]];
-    [self prepareChatPanel];
-    [self startSession];
-}
-
-- (void)prepareChatPanel {
-    UILabel *heading = [[UILabel alloc] init];
-    heading.text = @"Conectado ao WhatsApp";
-    heading.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-    self.recipient = [[UITextField alloc] init];
-    self.recipient.placeholder = @"Número com código do país";
-    self.recipient.borderStyle = UITextBorderStyleRoundedRect;
-    self.recipient.keyboardType = UIKeyboardTypePhonePad;
-    self.recipient.accessibilityLabel = @"Número de destino";
     self.draft = [[UITextField alloc] init];
     self.draft.placeholder = @"Mensagem";
     self.draft.borderStyle = UITextBorderStyleRoundedRect;
+    self.draft.returnKeyType = UIReturnKeySend;
     self.draft.accessibilityLabel = @"Mensagem de texto";
+    [self.draft addTarget:self action:@selector(sendMessage) forControlEvents:UIControlEventEditingDidEndOnExit];
+    self.send = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.send.tintColor = Color(0x075E54);
+    [self.send setTitle:@"Enviar" forState:UIControlStateNormal];
+    [self.send addTarget:self action:@selector(sendMessage) forControlEvents:UIControlEventTouchUpInside];
+    [self.send setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
-    self.sendButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.sendButton setTitle:@"Enviar" forState:UIControlStateNormal];
-    [self.sendButton addTarget:self action:@selector(sendText) forControlEvents:UIControlEventTouchUpInside];
-    self.sendStatus = [[UILabel alloc] init];
-    self.sendStatus.numberOfLines = 0;
-    self.sendStatus.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-
-    self.transcript = [[UITextView alloc] init];
-    self.transcript.editable = NO;
-    self.transcript.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    self.transcript.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1];
-    self.transcript.accessibilityLabel = @"Mensagens recentes";
-    [self.transcript setContentHuggingPriority:UILayoutPriorityDefaultLow
-                                     forAxis:UILayoutConstraintAxisVertical];
-
-    self.chatPanel = [[UIStackView alloc] initWithArrangedSubviews:@[
-        heading, self.recipient, self.draft, self.sendButton, self.sendStatus, self.transcript
-    ]];
-    self.chatPanel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.chatPanel.axis = UILayoutConstraintAxisVertical;
-    self.chatPanel.spacing = 8;
-    self.chatPanel.hidden = YES;
-    [self.view addSubview:self.chatPanel];
-    UILayoutGuide *safeArea = self.view.safeAreaLayoutGuide;
+    UIStackView *composer = [[UIStackView alloc] initWithArrangedSubviews:@[self.draft, self.send]];
+    composer.translatesAutoresizingMaskIntoConstraints = NO;
+    composer.spacing = 10;
+    composer.layoutMarginsRelativeArrangement = YES;
+    composer.layoutMargins = UIEdgeInsetsMake(7, 12, 7, 12);
+    [self.view addSubview:composer];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    self.composerBottom = [composer.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor];
     [NSLayoutConstraint activateConstraints:@[
-        [self.chatPanel.topAnchor constraintEqualToAnchor:safeArea.topAnchor constant:12],
-        [self.chatPanel.bottomAnchor constraintEqualToAnchor:safeArea.bottomAnchor constant:-12],
-        [self.chatPanel.leadingAnchor constraintEqualToAnchor:safeArea.leadingAnchor constant:14],
-        [self.chatPanel.trailingAnchor constraintEqualToAnchor:safeArea.trailingAnchor constant:-14]
+        [self.table.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [self.table.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [self.table.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [self.table.bottomAnchor constraintEqualToAnchor:composer.topAnchor],
+        [composer.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [composer.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        self.composerBottom,
+        [self.draft.heightAnchor constraintGreaterThanOrEqualToConstant:36],
+        [self.send.widthAnchor constraintGreaterThanOrEqualToConstant:50]
     ]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(moveComposer:)
+                                                 name:UIKeyboardWillChangeFrameNotification object:nil];
 }
 
-- (void)sendText {
-    if (self.sending) {
-        return;
-    }
-    NSString *number = [self.recipient.text copy] ?: @"";
-    NSString *text = [self.draft.text copy] ?: @"";
-    self.sending = YES;
-    self.sendButton.enabled = NO;
-    self.sendStatus.text = @"Enviando…";
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self refresh];
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:0.6 target:self selector:@selector(refresh) userInfo:nil repeats:YES];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.timer invalidate];
+    self.timer = nil;
     [self.view endEditing:YES];
+}
+
+- (void)moveComposer:(NSNotification *)notice {
+    if (!self.view.window) return;
+    CGRect keyboard = [notice.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    keyboard = [self.view convertRect:keyboard fromView:nil];
+    CGFloat overlap = MAX(0, CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(keyboard));
+    self.composerBottom.constant = -MAX(0, overlap - self.view.safeAreaInsets.bottom);
+    NSTimeInterval duration = [notice.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    UIViewAnimationOptions curve = [notice.userInfo[UIKeyboardAnimationCurveUserInfoKey] unsignedIntegerValue] << 16;
+    [UIView animateWithDuration:duration delay:0 options:curve animations:^{ [self.view layoutIfNeeded]; } completion:nil];
+}
+
+- (void)refresh {
+    NSDictionary *snapshot = Snapshot(self.accountPath);
+    self.send.enabled = !self.sending && [snapshot[@"state"] isEqualToString:@"connected"];
+    NSMutableArray *filtered = [NSMutableArray array];
+    for (NSDictionary *entry in snapshot[@"messages"]) {
+        if ([entry[@"chat"] isEqualToString:self.chat]) [filtered addObject:entry];
+    }
+    if ([self.messages isEqualToArray:filtered]) return;
+    self.messages = filtered;
+    [self.table reloadData];
+    if (filtered.count) {
+        [self.table scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:filtered.count - 1 inSection:0]
+                        atScrollPosition:UITableViewScrollPositionBottom animated:NO];
+    }
+}
+
+- (void)sendMessage {
+    NSString *text = [self.draft.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!self.send.enabled || text.length == 0) return;
+    self.sending = YES;
+    self.send.enabled = NO;
+    NSString *accountPath = self.accountPath;
+    NSString *chat = self.chat;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        char *raw = SendLinkText((char *)number.UTF8String, (char *)text.UTF8String);
+        char *raw = SendLinkText((char *)accountPath.fileSystemRepresentation, (char *)chat.UTF8String, (char *)text.UTF8String);
         NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
         free(raw);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.sending = NO;
-            self.sendButton.enabled = YES;
-            if (!error && [self.draft.text isEqualToString:text]) {
+            if (!error && [[self.draft.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] isEqualToString:text]) {
                 self.draft.text = @"";
             }
-            self.sendStatus.text = error ?: @"Envio confirmado pelo WhatsApp.";
+            if (error && self.view.window) {
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Mensagem"
+                    message:error preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                [self presentViewController:alert animated:YES completion:nil];
+            }
+            [self refresh];
         });
     });
 }
 
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.messages.count; }
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *entry = self.messages[indexPath.row];
+    BOOL outgoing = [entry[@"outgoing"] boolValue];
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.backgroundColor = [UIColor clearColor];
+    UILabel *body = [[UILabel alloc] init];
+    body.text = entry[@"text"];
+    body.numberOfLines = 0;
+    body.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    UILabel *time = [[UILabel alloc] init];
+    time.text = MessageTime(entry[@"time"]);
+    time.textColor = Color(0x52615E);
+    time.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
+    time.textAlignment = NSTextAlignmentRight;
+    UIStackView *tile = [[UIStackView alloc] initWithArrangedSubviews:@[body, time]];
+    tile.axis = UILayoutConstraintAxisVertical;
+    tile.spacing = 3;
+    tile.layoutMarginsRelativeArrangement = YES;
+    tile.layoutMargins = UIEdgeInsetsMake(7, 10, 5, 10);
+    tile.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *bubble = [[UIView alloc] init];
+    bubble.translatesAutoresizingMaskIntoConstraints = NO;
+    bubble.backgroundColor = outgoing ? Color(0xDCF8C6) : [UIColor whiteColor];
+    bubble.layer.cornerRadius = 11;
+    [cell.contentView addSubview:bubble];
+    [bubble addSubview:tile];
+    [NSLayoutConstraint activateConstraints:@[
+        [bubble.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:3],
+        [bubble.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-3],
+        [bubble.widthAnchor constraintLessThanOrEqualToAnchor:cell.contentView.widthAnchor multiplier:0.82],
+        outgoing ? [bubble.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-12]
+                 : [bubble.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:12],
+        [tile.topAnchor constraintEqualToAnchor:bubble.topAnchor],
+        [tile.bottomAnchor constraintEqualToAnchor:bubble.bottomAnchor],
+        [tile.leadingAnchor constraintEqualToAnchor:bubble.leadingAnchor],
+        [tile.trailingAnchor constraintEqualToAnchor:bubble.trailingAnchor]
+    ]];
+    return cell;
+}
+@end
+
+@interface RetroHomeController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UITableView *table;
+@property (nonatomic, strong) UILabel *hint;
+@property (nonatomic, strong) UILabel *linkStatus;
+@property (nonatomic, strong) UIImageView *qr;
+@property (nonatomic, strong) UIButton *connect;
+@property (nonatomic, strong) UIStackView *linkPanel;
+@property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, copy) NSArray<NSDictionary *> *accounts;
+@property (nonatomic, copy) NSString *activeID;
+@property (nonatomic, copy) NSString *activePath;
+@property (nonatomic, copy) NSArray<NSDictionary *> *rows;
+@property (nonatomic, copy) NSString *renderedQR;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *paths;
+@property (nonatomic) BOOL showingAccounts;
+@end
+
+@implementation RetroHomeController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = Color(0xF5F7F6);
+    self.view.tintColor = Color(0x075E54);
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    self.accounts = [defaults arrayForKey:@"RetroZapAccounts"] ?:
+        @[@{@"id": @"principal", @"name": @"Conta principal"}];
+    self.paths = [NSMutableDictionary dictionary];
+    self.activeID = [defaults stringForKey:@"RetroZapActiveAccount"] ?: @"principal";
+    [self prepareLayout];
+    for (NSDictionary *entry in self.accounts) {
+        if (![entry[@"id"] isEqualToString:self.activeID] && [entry[@"linked"] boolValue]) {
+            NSString *path = [self pathForAccount:entry[@"id"]];
+            if (path) StartLinkSession((char *)path.fileSystemRepresentation);
+        }
+    }
+    [self openAccount:self.activeID];
+}
+
+- (void)prepareLayout {
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    self.table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    self.table.translatesAutoresizingMaskIntoConstraints = NO;
+    self.table.backgroundColor = Color(0xF5F7F6);
+    self.table.rowHeight = 62;
+    self.table.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.table.dataSource = self;
+    self.table.delegate = self;
+    [self.view addSubview:self.table];
+    self.hint = [[UILabel alloc] init];
+    self.hint.text = @"Toque em Nova para iniciar uma conversa.";
+    self.hint.textColor = Color(0x52615E);
+    self.hint.textAlignment = NSTextAlignmentCenter;
+    self.hint.numberOfLines = 0;
+    self.table.backgroundView = self.hint;
+
+    self.linkStatus = [[UILabel alloc] init];
+    self.linkStatus.textAlignment = NSTextAlignmentCenter;
+    self.linkStatus.numberOfLines = 0;
+    self.qr = [[UIImageView alloc] init];
+    self.qr.contentMode = UIViewContentModeScaleAspectFit;
+    self.qr.layer.magnificationFilter = kCAFilterNearest;
+    [self.qr.widthAnchor constraintEqualToConstant:228].active = YES;
+    NSLayoutConstraint *height = [self.qr.heightAnchor constraintEqualToAnchor:self.qr.widthAnchor];
+    height.priority = 999;
+    height.active = YES;
+    self.connect = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.connect setTitle:@"Conectar" forState:UIControlStateNormal];
+    [self.connect addTarget:self action:@selector(connectActive) forControlEvents:UIControlEventTouchUpInside];
+    self.linkPanel = [[UIStackView alloc] initWithArrangedSubviews:@[self.linkStatus, self.qr, self.connect]];
+    self.linkPanel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.linkPanel.axis = UILayoutConstraintAxisVertical;
+    self.linkPanel.alignment = UIStackViewAlignmentCenter;
+    self.linkPanel.spacing = 13;
+    [self.view addSubview:self.linkPanel];
+
+    UIView *floating = [[UIView alloc] init];
+    floating.translatesAutoresizingMaskIntoConstraints = NO;
+    floating.backgroundColor = [UIColor whiteColor];
+    floating.layer.cornerRadius = 22;
+    floating.layer.shadowColor = Color(0x075E54).CGColor;
+    floating.layer.shadowOpacity = 0.17;
+    floating.layer.shadowRadius = 10;
+    floating.layer.shadowOffset = CGSizeMake(0, 4);
+    [self.view addSubview:floating];
+
+    NSArray *names = @[@"Conversas", @"Nova", @"Contas"];
+    NSArray *selectors = @[NSStringFromSelector(@selector(showChats)), NSStringFromSelector(@selector(newChat)),
+                           NSStringFromSelector(@selector(showAccounts))];
+    UIStackView *menu = [[UIStackView alloc] init];
+    menu.translatesAutoresizingMaskIntoConstraints = NO;
+    menu.distribution = UIStackViewDistributionFillEqually;
+    [floating addSubview:menu];
+    for (NSUInteger index = 0; index < names.count; index++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        button.tintColor = Color(0x075E54);
+        button.accessibilityLabel = names[index];
+        [button addTarget:self action:NSSelectorFromString(selectors[index]) forControlEvents:UIControlEventTouchUpInside];
+        UIImageView *icon = [[UIImageView alloc] initWithImage:MenuIcon(index)];
+        UILabel *label = [[UILabel alloc] init];
+        label.text = names[index];
+        label.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+        label.textColor = Color(0x075E54);
+        UIStackView *item = [[UIStackView alloc] initWithArrangedSubviews:@[icon, label]];
+        item.translatesAutoresizingMaskIntoConstraints = NO;
+        item.userInteractionEnabled = NO;
+        item.axis = UILayoutConstraintAxisVertical;
+        item.alignment = UIStackViewAlignmentCenter;
+        item.spacing = 2;
+        [button addSubview:item];
+        [NSLayoutConstraint activateConstraints:@[
+            [item.centerXAnchor constraintEqualToAnchor:button.centerXAnchor],
+            [item.centerYAnchor constraintEqualToAnchor:button.centerYAnchor]
+        ]];
+        [menu addArrangedSubview:button];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [floating.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:23],
+        [floating.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-23],
+        [floating.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-10],
+        [floating.heightAnchor constraintEqualToConstant:55],
+        [menu.leadingAnchor constraintEqualToAnchor:floating.leadingAnchor],
+        [menu.trailingAnchor constraintEqualToAnchor:floating.trailingAnchor],
+        [menu.topAnchor constraintEqualToAnchor:floating.topAnchor],
+        [menu.bottomAnchor constraintEqualToAnchor:floating.bottomAnchor],
+        [self.table.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [self.table.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [self.table.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [self.table.bottomAnchor constraintEqualToAnchor:floating.topAnchor constant:-9],
+        [self.linkPanel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [self.linkPanel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [self.linkPanel.centerYAnchor constraintEqualToAnchor:self.table.centerYAnchor],
+        [self.linkStatus.widthAnchor constraintLessThanOrEqualToAnchor:self.linkPanel.widthAnchor]
+    ]];
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self
-                              selector:@selector(refreshStatus:) userInfo:nil repeats:YES];
+    [self refresh];
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:0.6 target:self selector:@selector(refresh) userInfo:nil repeats:YES];
 }
 
-- (void)viewDidDisappear:(BOOL)animated {
-    [super viewDidDisappear:animated];
-    [self.pollTimer invalidate];
-    self.pollTimer = nil;
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.timer invalidate];
+    self.timer = nil;
 }
 
-- (void)startSession {
-    NSFileManager *files = [NSFileManager defaultManager];
-    NSURL *support = [[files URLsForDirectory:NSApplicationSupportDirectory
-                                  inDomains:NSUserDomainMask] firstObject];
-    NSURL *folder = [support URLByAppendingPathComponent:@"LinkedSession" isDirectory:YES];
-    NSDictionary *attributes = @{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication,
-                                 NSFilePosixPermissions: @0700};
-    if (!folder || ![files createDirectoryAtURL:folder withIntermediateDirectories:YES
-                                     attributes:attributes error:NULL] ||
-        ![folder setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL]) {
-        self.status.text = @"Não foi possível preparar o armazenamento local.";
-        self.retry.hidden = NO;
-        return;
-    }
-
-    self.status.text = @"Conectando…";
-    self.retry.hidden = YES;
-    NSURL *database = [folder URLByAppendingPathComponent:@"session.sqlite"];
-    StartLinkSession((char *)database.fileSystemRepresentation);
+- (void)openAccount:(NSString *)account {
+    self.activeID = account;
+    self.activePath = [self pathForAccount:account];
+    [[NSUserDefaults standardUserDefaults] setObject:account forKey:@"RetroZapActiveAccount"];
+    [self connectActive];
+    [self showChats];
 }
 
-- (void)refreshStatus:(NSTimer *)timer {
-    char *raw = ReadLinkStatus();
-    if (!raw) {
-        return;
+- (NSString *)pathForAccount:(NSString *)account {
+    NSString *path = self.paths[account];
+    if (!path) {
+        path = AccountPath(account);
+        if (path) self.paths[account] = path;
     }
-    NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
-    free(raw);
-    NSDictionary *result = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    NSString *state = result[@"state"];
-    if (state.length == 0) {
-        return;
-    }
-    NSDictionary *messages = @{
-        @"connecting": @"Conectando…",
-        @"qr": @"No celular da conta de teste, abra Aparelhos conectados e escaneie o QR.",
-        @"linking": @"Conta vinculada. Aguardando conexão…",
-        @"connected": @"Dispositivo vinculado\nConectado ao WhatsApp",
-        @"reconnecting": @"Reconectando…",
-        @"logged_out": @"A sessão foi encerrada pelo WhatsApp.",
-        @"outdated": @"O WhatsApp recusou a versão do cliente.",
-        @"expired": @"O código ou a conexão expirou.",
-        @"storage_error": @"Não foi possível abrir a sessão local.",
-        @"connection_error": @"Falha na conexão com o WhatsApp.",
-        @"pairing_error": @"Não foi possível vincular o aparelho."
-    };
-    self.status.text = messages[state] ?: @"Falha no teste de vinculação.";
-    self.retry.hidden = [result[@"busy"] boolValue];
+    return path;
+}
 
-    BOOL connected = [state isEqualToString:@"connected"];
-    if (!connected && !self.chatPanel.hidden) {
-        [self.view endEditing:YES];
-    }
-    self.pairingPanel.hidden = connected;
-    self.chatPanel.hidden = !connected;
-    if (connected) {
-        NSMutableArray<NSString *> *lines = [NSMutableArray array];
-        for (NSDictionary *entry in result[@"messages"]) {
-            NSString *direction = [entry[@"outgoing"] boolValue] ? @"Para" : @"De";
-            [lines addObject:[NSString stringWithFormat:@"%@ %@\n%@", direction, entry[@"peer"], entry[@"text"]]];
-        }
-        NSString *recent = lines.count ? [lines componentsJoinedByString:@"\n\n"] : @"Nenhuma mensagem nesta sessão.";
-        if (![self.transcript.text isEqualToString:recent]) {
-            self.transcript.text = recent;
-            [self.transcript scrollRangeToVisible:NSMakeRange(recent.length - 1, 1)];
+- (void)connectActive {
+    if (self.activePath) StartLinkSession((char *)self.activePath.fileSystemRepresentation);
+}
+
+- (void)showChats { self.showingAccounts = NO; [self refresh]; }
+- (void)showAccounts { self.showingAccounts = YES; [self refresh]; }
+
+- (void)addAccount {
+    NSDictionary *entry = @{@"id": [NSUUID UUID].UUIDString,
+                            @"name": [NSString stringWithFormat:@"Conta %lu", (unsigned long)self.accounts.count + 1]};
+    self.accounts = [self.accounts arrayByAddingObject:entry];
+    [[NSUserDefaults standardUserDefaults] setObject:self.accounts forKey:@"RetroZapAccounts"];
+    [self openAccount:entry[@"id"]];
+}
+
+- (void)refresh {
+    NSDictionary *snapshot = self.activePath ? Snapshot(self.activePath) : @{};
+    NSString *state = snapshot[@"state"];
+    NSMutableArray *saved = nil;
+    for (NSUInteger index = 0; index < self.accounts.count; index++) {
+        NSDictionary *entry = self.accounts[index];
+        NSString *path = self.paths[entry[@"id"]];
+        if (![entry[@"linked"] boolValue] && path && [Snapshot(path)[@"state"] isEqualToString:@"connected"]) {
+            if (!saved) saved = [self.accounts mutableCopy];
+            NSMutableDictionary *linked = [entry mutableCopy];
+            linked[@"linked"] = @YES;
+            saved[index] = linked;
         }
     }
-
-    NSString *code = result[@"qr"];
-    if (code.length == 0) {
-        self.shownCode = nil;
-        self.codeView.hidden = YES;
-        self.codeView.image = nil;
-    } else if (![self.shownCode isEqualToString:code]) {
+    if (saved) {
+        self.accounts = saved;
+        [[NSUserDefaults standardUserDefaults] setObject:saved forKey:@"RetroZapAccounts"];
+    }
+    NSMutableArray *rows = [NSMutableArray array];
+    if (self.showingAccounts) {
+        self.title = @"Contas";
+        for (NSDictionary *entry in self.accounts) {
+            NSString *path = [self pathForAccount:entry[@"id"]];
+            NSString *status = path ? ConnectionText(Snapshot(path)[@"state"]) : @"Armazenamento indisponível";
+            [rows addObject:@{@"id": entry[@"id"], @"title": entry[@"name"], @"subtitle": status}];
+        }
+        [rows addObject:@{@"title": @"Adicionar conta", @"subtitle": @"Vincular pelo QR"}];
+    } else {
+        self.title = @"Conversas";
+        for (NSDictionary *entry in self.accounts) {
+            if ([entry[@"id"] isEqualToString:self.activeID]) {
+                self.title = [@"Conversas · " stringByAppendingString:entry[@"name"]];
+                break;
+            }
+        }
+        NSMutableSet *seen = [NSMutableSet set];
+        for (NSDictionary *message in [snapshot[@"messages"] reverseObjectEnumerator]) {
+            NSString *chat = message[@"chat"];
+            if (!chat.length || [seen containsObject:chat]) continue;
+            [seen addObject:chat];
+            [rows addObject:@{@"chat": chat, @"title": message[@"peer"],
+                              @"subtitle": message[@"text"], @"time": MessageTime(message[@"time"])}];
+        }
+    }
+    BOOL needsLink = !self.showingAccounts && rows.count == 0 && ![state isEqualToString:@"connected"];
+    self.linkPanel.hidden = !needsLink;
+    self.table.hidden = needsLink;
+    self.hint.hidden = rows.count > 0 || self.showingAccounts;
+    self.linkStatus.text = self.activePath ? ConnectionText(state) : @"Armazenamento indisponível.";
+    self.connect.hidden = [snapshot[@"busy"] boolValue];
+    NSString *code = needsLink ? snapshot[@"qr"] : nil;
+    if (!code.length) {
+        self.qr.hidden = YES;
+        self.qr.image = nil;
+        self.renderedQR = nil;
+    } else if (![self.renderedQR isEqualToString:code]) {
         CIFilter *filter = [CIFilter filterWithName:@"CIQRCodeGenerator"];
         [filter setValue:[code dataUsingEncoding:NSUTF8StringEncoding] forKey:@"inputMessage"];
-        CIImage *image = filter.outputImage;
+        CIImage *image = [filter.outputImage imageByApplyingTransform:CGAffineTransformMakeScale(6, 6)];
         if (image) {
-            CIImage *scaled = [image imageByApplyingTransform:CGAffineTransformMakeScale(6, 6)];
-            CGImageRef rendered = [[CIContext contextWithOptions:nil]
-                                   createCGImage:scaled fromRect:scaled.extent];
-            if (rendered) {
-                self.shownCode = code;
-                self.codeView.image = [UIImage imageWithCGImage:rendered];
-                self.codeView.hidden = NO;
-                CGImageRelease(rendered);
+            CGImageRef pixels = [[CIContext contextWithOptions:nil] createCGImage:image fromRect:image.extent];
+            if (pixels) {
+                self.qr.image = [UIImage imageWithCGImage:pixels];
+                CGImageRelease(pixels);
+                self.qr.hidden = NO;
+                self.renderedQR = code;
             }
         }
     }
+    if (![self.rows isEqualToArray:rows]) {
+        self.rows = rows;
+        [self.table reloadData];
+    }
 }
 
+- (void)newChat {
+    if (!self.activePath) return;
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Nova conversa"
+        message:@"Informe o número com código do país e DDD." preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.keyboardType = UIKeyboardTypePhonePad;
+        field.placeholder = @"+55 11 99999-0000";
+    }];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakPrompt = prompt;
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Abrir" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *number = weakPrompt.textFields.firstObject.text ?: @"";
+        char *raw = NormalizeLinkRecipient((char *)number.UTF8String);
+        if (raw) {
+            NSString *chat = [NSString stringWithUTF8String:raw];
+            free(raw);
+            [weakSelf openChat:chat title:[@"+" stringByAppendingString:[chat componentsSeparatedByString:@"@"].firstObject]];
+        } else {
+            [weakSelf showInvalidNumber];
+        }
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
+}
+
+- (void)showInvalidNumber {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Número inválido"
+        message:@"Inclua o código do país e o DDD." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)openChat:(NSString *)chat title:(NSString *)title {
+    RetroChatController *controller = [[RetroChatController alloc] init];
+    controller.accountPath = self.activePath;
+    controller.chat = chat;
+    controller.title = title;
+    [self.navigationController pushViewController:controller animated:YES];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.rows.count; }
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *row = self.rows[indexPath.row];
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"conversation"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"conversation"];
+    cell.textLabel.text = row[@"title"];
+    NSString *time = row[@"time"];
+    cell.detailTextLabel.text = time.length ? [NSString stringWithFormat:@"%@  ·  %@", time, row[@"subtitle"]] : row[@"subtitle"];
+    cell.detailTextLabel.textColor = Color(0x52615E);
+    cell.accessoryType = self.showingAccounts && [row[@"id"] isEqualToString:self.activeID]
+        ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *row = self.rows[indexPath.row];
+    if (self.showingAccounts) {
+        if (row[@"id"]) [self openAccount:row[@"id"]];
+        else [self addAccount];
+    } else {
+        [self openChat:row[@"chat"] title:row[@"title"]];
+    }
+}
 @end
 
 UIViewController *CreateLinkViewController(void) {
-    return [[LinkViewController alloc] init];
+    RetroHomeController *home = [[RetroHomeController alloc] init];
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:home];
+    navigation.navigationBar.barStyle = UIBarStyleBlack;
+    navigation.navigationBar.barTintColor = Color(0x075E54);
+    navigation.navigationBar.tintColor = [UIColor whiteColor];
+    navigation.navigationBar.titleTextAttributes = @{NSForegroundColorAttributeName: [UIColor whiteColor]};
+    navigation.navigationBar.translucent = NO;
+    return navigation;
 }
