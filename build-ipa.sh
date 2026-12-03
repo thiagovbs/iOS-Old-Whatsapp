@@ -26,12 +26,12 @@ if [[ "${1:-}" == "--qr" ]]; then
         cd "$root/qrengine"
         GOOS=ios GOARCH=arm64 CGO_ENABLED=1 \
             CC="$(xcrun --sdk iphoneos --find clang)" \
-            CGO_CFLAGS="-miphoneos-version-min=12.0 -isysroot \"$sdk\"" \
-            CGO_LDFLAGS="-miphoneos-version-min=12.0 -isysroot \"$sdk\"" \
+            CGO_CFLAGS="-target arm64-apple-ios12.0 -isysroot \"$sdk\"" \
+            CGO_LDFLAGS="-target arm64-apple-ios12.0 -isysroot \"$sdk\"" \
             go build -mod=readonly -buildmode=c-archive -o "$stage/qrengine.a" .
     )
     extra=(-DIPOD_QR_PROBE -I "$stage" "$stage/qrengine.a"
-           -framework CoreImage -framework QuartzCore -framework CoreFoundation
+           -framework CoreImage -framework CoreGraphics -framework QuartzCore -framework CoreFoundation
            -framework Security -lresolv)
 fi
 
@@ -42,7 +42,7 @@ xcrun --sdk iphoneos clang \
 
 codesign --force --sign - --digest-algorithm=sha1,sha256 "$app"
 codesign --verify --strict "$app"
-xcrun lipo -verify_arch arm64 "$app/IPodProbe"
+xcrun lipo "$app/IPodProbe" -verify_arch arm64
 minimum="$(xcrun otool -l "$app/IPodProbe" | awk '
     $1 == "cmd" { command = $2 }
     command == "LC_BUILD_VERSION" && $1 == "minos" { print $2 }
