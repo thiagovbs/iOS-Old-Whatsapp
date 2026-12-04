@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/mattn/go-sqlite3 v1.14.53
+	github.com/pion/opus v0.1.0
 	go.mau.fi/util v0.11.1
 	go.mau.fi/whatsmeow v0.0.0-20261202155347-f9f3b1a41006
 	golang.org/x/image v0.48.0

@@ -149,7 +149,8 @@ WITH anchor AS (
 	SELECT t.* FROM texts t, anchor a WHERE t.owner = ? AND t.chat = ?
 	AND (t.sent_at, t.id) > (a.sent_at, a.id) ORDER BY t.sent_at, t.id LIMIT 30
 )
-SELECT t.id, t.remote, t.body, t.sent_at, t.outgoing, t.kind, t.filename, COALESCE(s.sender, '') AS sender
+SELECT t.id, t.remote, t.body, t.sent_at, t.outgoing, t.kind, t.filename, COALESCE(s.sender, '') AS sender,
+(SELECT COALESCE(MAX(e.expires_at),0) FROM message_expiry e WHERE e.owner=t.owner AND e.chat=t.chat AND e.id=t.id)
 FROM (SELECT * FROM before UNION ALL SELECT * FROM after) t
 LEFT JOIN message_senders s ON s.owner = t.owner AND s.chat = t.chat AND s.id = t.id
 ORDER BY t.sent_at, t.id`, owner, chat, id, owner, chat, owner, chat)

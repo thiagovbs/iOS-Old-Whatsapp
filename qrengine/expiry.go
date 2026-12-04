@@ -47,11 +47,20 @@ func timedText(text string, seconds uint32, changedAt int64) *waE2E.Message {
 	if seconds == 0 {
 		return &waE2E.Message{Conversation: proto.String(text)}
 	}
+	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text: proto.String(text), ContextInfo: expiryContext(seconds, changedAt),
+	}}
+}
+
+func expiryContext(seconds uint32, changedAt int64) *waE2E.ContextInfo {
+	if seconds == 0 {
+		return nil
+	}
 	contextInfo := &waE2E.ContextInfo{Expiration: proto.Uint32(seconds)}
 	if changedAt > 0 {
 		contextInfo.EphemeralSettingTimestamp = proto.Int64(changedAt)
 	}
-	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(text), ContextInfo: contextInfo}}
+	return contextInfo
 }
 
 func (account *accountSession) receiveChatExpiry(ctx context.Context, client *whatsmeow.Client, event *events.Message) bool {
@@ -136,7 +145,7 @@ func (store *historyStore) purgeExpired(ctx context.Context, owner string) error
 		return err
 	}
 	defer tx.Rollback()
-	for _, table := range []string{"unread_messages", "message_senders", "message_search", "message_actions", "message_receipts", "texts"} {
+	for _, table := range []string{"unread_messages", "message_senders", "message_search", "message_actions", "message_receipts", "synced_stars", "synced_message_pins", "texts"} {
 		_, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE owner=? AND (chat,id) IN "+
 			"(SELECT chat,id FROM message_expiry WHERE owner=? AND purged=0 AND expires_at<=?)", owner, owner, now)
 		if err != nil {

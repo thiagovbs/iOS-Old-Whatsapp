@@ -3,9 +3,16 @@
 package main
 
 import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -14,7 +21,7 @@ func TestDescribeMedia(t *testing.T) {
 		kind, name, label string
 		message           *waE2E.Message
 	}{
-		{"audio", "audio.ogg", "Mensagem de voz", &waE2E.Message{AudioMessage: &waE2E.AudioMessage{
+		{"voice", "audio.ogg", "Mensagem de voz", &waE2E.Message{AudioMessage: &waE2E.AudioMessage{
 			Mimetype: proto.String("audio/ogg; codecs=opus"), PTT: proto.Bool(true),
 		}}},
 		{"video", "video.mp4", "Legenda", &waE2E.Message{VideoMessage: &waE2E.VideoMessage{Caption: proto.String(" Legenda ")}}},
@@ -34,6 +41,57 @@ func TestDescribeMedia(t *testing.T) {
 				t.Fatalf("attachment reference changed: %v", &decoded)
 			}
 		})
+	}
+}
+
+func TestConvertTemporaryAttachment(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	event := &events.Message{
+		IsEphemeral: true,
+		Info: types.MessageInfo{ID: "attachment", Timestamp: now, MessageSource: types.MessageSource{
+			Chat: types.NewJID("15551234567", types.DefaultUserServer),
+		}},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			ContextInfo: &waE2E.ContextInfo{Expiration: proto.Uint32(86400)},
+		}},
+	}
+	record, ok := convertMessage(context.Background(), nil, event)
+	if !ok || record.Kind != "image" || len(record.Media) == 0 || record.ExpiresAt != now.Unix()+86400 {
+		t.Fatalf("temporary attachment = %+v, accepted = %t", record, ok)
+	}
+	event.Info.Timestamp = now.Add(-48 * time.Hour)
+	if _, ok := convertMessage(context.Background(), nil, event); ok {
+		t.Fatal("accepted expired attachment")
+	}
+}
+
+func TestAttachmentReferenceHonorsExpiryBeforePurge(t *testing.T) {
+	ctx := context.Background()
+	store, err := openHistory(ctx, filepath.Join(t.TempDir(), "session.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.db.Close()
+	now := time.Now().Unix()
+	const owner, chat = "owner", "15551234567@s.whatsapp.net"
+	records := []chatMessage{
+		{ID: "persistent", Chat: chat, Remote: chat, Kind: "image", Media: []byte("a"), Time: now},
+		{ID: "timed", Chat: chat, Remote: chat, Kind: "image", Media: []byte("b"), Time: now, ExpiresAt: now + 600},
+	}
+	if _, err := store.save(ctx, owner, nil, records); err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		payload, expiresAt, err := store.attachmentReference(ctx, owner, chat, record.ID)
+		if err != nil || expiresAt != record.ExpiresAt || string(payload) != string(record.Media) {
+			t.Fatalf("%s reference = %q, %d, %v", record.ID, payload, expiresAt, err)
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, "UPDATE message_expiry SET expires_at=? WHERE id='timed'", now-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.attachmentReference(ctx, owner, chat, "timed"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expired reference error = %v", err)
 	}
 }
 

@@ -62,11 +62,15 @@ func (store *historyStore) decorateMessageActions(ctx context.Context, owner str
 		return err
 	}
 	rows, err := store.db.QueryContext(ctx, `
-SELECT a.id, CASE WHEN a.quote_id='' THEN a.quoted ELSE COALESCE((
+SELECT m.id, CASE WHEN COALESCE(a.quote_id,'')='' THEN COALESCE(a.quoted,'') ELSE COALESCE((
 	SELECT substr(t.body,1,180) FROM texts t WHERE t.owner=a.owner AND t.chat=a.chat AND t.id=a.quote_id
 	AND NOT EXISTS (SELECT 1 FROM message_expiry e WHERE e.owner=t.owner AND e.chat=t.chat AND e.id=t.id)
-), 'Mensagem citada') END, a.reaction, a.starred, a.pinned, a.revoked, a.edited_at > 0 FROM message_actions a
-WHERE a.owner = ? AND a.chat = ? AND a.id IN (SELECT value FROM json_each(?))`,
+), 'Mensagem citada') END, COALESCE(a.reaction,''), COALESCE(s.starred,a.starred,0),
+COALESCE(p.until_at>strftime('%s','now')+0,a.pinned,0), COALESCE(a.revoked,0), COALESCE(a.edited_at>0,0)
+FROM texts m LEFT JOIN message_actions a ON a.owner=m.owner AND a.chat=m.chat AND a.id=m.id
+LEFT JOIN synced_stars s ON s.owner=m.owner AND s.chat=m.chat AND s.id=m.id
+LEFT JOIN synced_message_pins p ON p.owner=m.owner AND p.chat=m.chat AND p.id=m.id
+WHERE m.owner = ? AND m.chat = ? AND m.id IN (SELECT value FROM json_each(?))`,
 		owner, messages[0].Chat, string(selection))
 	if err != nil {
 		return err
@@ -80,7 +84,7 @@ WHERE a.owner = ? AND a.chat = ? AND a.id IN (SELECT value FROM json_each(?))`,
 		}
 		message := byID[id]
 		message.Quoted, message.Reaction = quoted, reaction
-		message.Starred, message.Pinned, message.Revoked, message.Edited = starred, pinned, revoked, edited
+		message.Starred, message.Pinned, message.Revoked, message.Edited = starred && !revoked, pinned && !revoked, revoked, edited
 	}
 	return rows.Err()
 }
@@ -326,10 +330,13 @@ func ApplyLinkMessageAction(path, chat, id, actionName, arg *C.char) *C.char {
 	}
 	switch action {
 	case "star", "unstar", "pin", "unpin":
-		write, stopWrite := context.WithTimeout(context.Background(), 5*time.Second)
+		if client == nil || sessionContext == nil || !client.IsLoggedIn() {
+			return C.CString("Conecte a conta para sincronizar a alteração.")
+		}
+		write, stopWrite := context.WithTimeout(sessionContext, 20*time.Second)
 		defer stopWrite()
-		if err := store.recordMessageAction(write, owner, target, action, "", 0); err != nil {
-			return C.CString("Não foi possível salvar a alteração no RetroZap.")
+		if message := syncOutgoingMark(write, client, store, owner, action, target); message != "" {
+			return C.CString(message)
 		}
 		return nil
 	case "reply", "edit":

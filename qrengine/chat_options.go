@@ -7,6 +7,8 @@ import "C"
 import (
 	"context"
 	"time"
+
+	"go.mau.fi/whatsmeow/appstate"
 )
 
 const chatOptionsSchema = `
@@ -19,16 +21,31 @@ CREATE TABLE IF NOT EXISTS chat_options (
 
 //export ApplyLinkChatOption
 func ApplyLinkChatOption(path, chat, action *C.char) *C.char {
-	store, owner, _ := historyAccount(C.GoString(path))
+	store, owner, account := historyAccount(C.GoString(path))
 	if store == nil || owner == "" {
 		return C.CString("Histórico indisponível.")
 	}
+	command := C.GoString(action)
+	chatID := C.GoString(chat)
+	if command == "pin" || command == "unpin" {
+		jid, valid := actionJID(chatID)
+		client, session := groupSessionContext(account)
+		if !valid || client == nil || session == nil || !client.IsLoggedIn() {
+			return C.CString("Conecte a conta para sincronizar a fixação.")
+		}
+		ctx, cancel := context.WithTimeout(session, 15*time.Second)
+		defer cancel()
+		pinned := command == "pin"
+		if err := client.SendAppState(ctx, appstate.BuildPin(jid, pinned)); err != nil {
+			return C.CString("Não foi possível sincronizar a fixação com o WhatsApp.")
+		}
+		if err := store.syncChatPin(ctx, owner, chatID, pinned); err != nil {
+			return C.CString("O WhatsApp confirmou a fixação, mas o iPod não atualizou a lista.")
+		}
+		return nil
+	}
 	column, value := "", 1
-	switch C.GoString(action) {
-	case "pin":
-		column = "pinned"
-	case "unpin":
-		column, value = "pinned", 0
+	switch command {
 	case "mute":
 		column = "muted"
 	case "unmute":

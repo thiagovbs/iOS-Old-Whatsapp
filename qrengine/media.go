@@ -9,7 +9,7 @@ import (
 	"context"
 	"fmt"
 	"image"
-	_ "image/jpeg"
+	"image/jpeg"
 	"image/png"
 	"math"
 	"mime"
@@ -24,11 +24,30 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"golang.org/x/image/draw"
 	"golang.org/x/image/webp"
 	"google.golang.org/protobuf/proto"
 )
 
 const maxAttachmentBytes = 20 * 1024 * 1024
+
+func photoThumbnail(data []byte, width, height int) []byte {
+	if width < 1 || height < 1 || int64(width)*int64(height) > 12_000_000 {
+		return nil
+	}
+	original, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil
+	}
+	scale := min(1.0, 128.0/float64(max(width, height)))
+	out := image.NewRGBA(image.Rect(0, 0, max(1, int(float64(width)*scale)), max(1, int(float64(height)*scale))))
+	draw.ApproxBiLinear.Scale(out, out.Bounds(), original, original.Bounds(), draw.Src, nil)
+	var encoded bytes.Buffer
+	if err := jpeg.Encode(&encoded, out, &jpeg.Options{Quality: 56}); err != nil || encoded.Len() > 8192 {
+		return nil
+	}
+	return encoded.Bytes()
+}
 
 type downloadable interface {
 	whatsmeow.DownloadableMessage
@@ -59,7 +78,11 @@ func downloadInfo(message *waE2E.Message) (downloadable, string, string) {
 		return document, "document", safeAttachmentName(document.GetFileName())
 	}
 	if audio := message.GetAudioMessage(); audio != nil {
-		return audio, "audio", "audio" + audioExtension(audio.GetMimetype())
+		kind := "audio"
+		if audio.GetPTT() {
+			kind = "voice"
+		}
+		return audio, kind, "audio" + audioExtension(audio.GetMimetype())
 	}
 	if video := message.GetVideoMessage(); video != nil {
 		if video.GetGifPlayback() {
@@ -198,9 +221,8 @@ func describeAttachment(result *chatMessage, message *waE2E.Message) bool {
 		result.Text = "Figurinha"
 	case "audio":
 		result.Text = "Áudio"
-		if message.GetAudioMessage().GetPTT() {
-			result.Text = "Mensagem de voz"
-		}
+	case "voice":
+		result.Text = "Mensagem de voz"
 	case "video", "gif":
 		result.Text = strings.TrimSpace(message.GetVideoMessage().GetCaption())
 		if result.Text == "" {
@@ -233,10 +255,11 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	seconds, _, err := store.chatExpiry(ctx, owner, canonicalChat(ctx, client, jid).String())
-	if err != nil || seconds > 0 {
-		return C.CString("Apenas mensagens de texto estão disponíveis com prazo de expiração.")
+	seconds, changedAt, err := store.chatExpiry(ctx, owner, canonicalChat(ctx, client, jid).String())
+	if err != nil {
+		return C.CString("Não foi possível consultar o prazo da conversa.")
 	}
+	contextInfo := expiryContext(seconds, changedAt)
 	filename := C.GoString(file)
 	kind := C.GoString(kindName)
 	viewOnce := kind == "image-once"
@@ -248,6 +271,7 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 		if location == nil {
 			return C.CString("Digite latitude e longitude válidas, separadas por vírgula.")
 		}
+		location.ContextInfo = contextInfo
 		return sendAttachment(ctx, account, client, jid, &waE2E.Message{LocationMessage: location})
 	}
 	info, err := os.Stat(filename)
@@ -281,10 +305,13 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 		if detected := mime.TypeByExtension(filepath.Ext(filename)); detected != "" {
 			mimeType = detected
 		}
-	case "audio":
+	case "audio", "voice":
 		mimeType = outgoingAudioMIME(data)
 		if mimeType == "" {
 			return C.CString("Escolha um áudio M4A, MP3, AAC ou Ogg Opus.")
+		}
+		if kind == "voice" && mimeType != "audio/ogg; codecs=opus" {
+			return C.CString("Escolha uma mensagem de voz em Ogg Opus.")
 		}
 		mediaType = whatsmeow.MediaAudio
 	case "video", "gif":
@@ -307,12 +334,17 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 			URL: proto.String(upload.URL), DirectPath: proto.String(upload.DirectPath), Mimetype: proto.String(mimeType),
 			FileLength: proto.Uint64(upload.FileLength), FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256,
 			MediaKey: upload.MediaKey, Width: proto.Uint32(uint32(config.Width)), Height: proto.Uint32(uint32(config.Height)),
+			ContextInfo: contextInfo,
+		}
+		if !viewOnce {
+			message.ImageMessage.JPEGThumbnail = photoThumbnail(data, config.Width, config.Height)
 		}
 	case "sticker":
 		message.StickerMessage = &waE2E.StickerMessage{
 			URL: proto.String(upload.URL), DirectPath: proto.String(upload.DirectPath), Mimetype: proto.String(mimeType),
 			FileLength: proto.Uint64(upload.FileLength), FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256,
 			MediaKey: upload.MediaKey, Width: proto.Uint32(512), Height: proto.Uint32(512), IsAnimated: proto.Bool(false),
+			ContextInfo: contextInfo,
 		}
 	case "document":
 		name := safeAttachmentName(filename)
@@ -320,18 +352,19 @@ func SendLinkAttachment(path, recipient, file, kindName *C.char) *C.char {
 			URL: proto.String(upload.URL), DirectPath: proto.String(upload.DirectPath), Mimetype: proto.String(mimeType),
 			FileLength: proto.Uint64(upload.FileLength), FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256,
 			MediaKey: upload.MediaKey, FileName: proto.String(name), Title: proto.String(name),
+			ContextInfo: contextInfo,
 		}
-	case "audio":
+	case "audio", "voice":
 		message.AudioMessage = &waE2E.AudioMessage{
 			URL: proto.String(upload.URL), DirectPath: proto.String(upload.DirectPath), Mimetype: proto.String(mimeType),
 			FileLength: proto.Uint64(upload.FileLength), FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256,
-			MediaKey: upload.MediaKey, PTT: proto.Bool(false),
+			MediaKey: upload.MediaKey, PTT: proto.Bool(kind == "voice"), ContextInfo: contextInfo,
 		}
 	case "video", "gif":
 		message.VideoMessage = &waE2E.VideoMessage{
 			URL: proto.String(upload.URL), DirectPath: proto.String(upload.DirectPath), Mimetype: proto.String(mimeType),
 			FileLength: proto.Uint64(upload.FileLength), FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256,
-			MediaKey: upload.MediaKey, GifPlayback: proto.Bool(kind == "gif"),
+			MediaKey: upload.MediaKey, GifPlayback: proto.Bool(kind == "gif"), ContextInfo: contextInfo,
 		}
 	}
 	if viewOnce {
@@ -353,10 +386,23 @@ func sendAttachment(ctx context.Context, account *accountSession, client *whatsm
 	chat := canonicalChat(ctx, client, jid)
 	record := chatMessage{ID: response.ID, Remote: remote.ToNonAD().String(), Chat: chat.String(),
 		Peer: chatLabel(chat, ""), Time: response.Timestamp.Unix(), Outgoing: true}
+	if expiration := messageExpiration(message); expiration > 0 {
+		record.ExpiresAt = record.Time + int64(expiration)
+	}
 	if describeAttachment(&record, message) {
 		account.saveMessages(client, nil, []chatMessage{record})
 	}
 	return nil
+}
+
+func (store *historyStore) attachmentReference(ctx context.Context, owner, chat, id string) ([]byte, int64, error) {
+	var payload []byte
+	var expiresAt int64
+	err := store.db.QueryRowContext(ctx, `SELECT t.media, COALESCE(e.expires_at,0)
+FROM texts t LEFT JOIN message_expiry e ON e.owner=t.owner AND e.chat=t.chat AND e.id=t.id
+WHERE t.owner=? AND t.chat=? AND t.id=? AND (e.expires_at IS NULL OR e.expires_at>?)`,
+		owner, chat, id, time.Now().Unix()).Scan(&payload, &expiresAt)
+	return payload, expiresAt, err
 }
 
 //export DownloadLinkAttachment
@@ -375,9 +421,7 @@ func DownloadLinkAttachment(path, chat, id, cache *C.char, result **C.char) *C.c
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	var payload []byte
-	err := store.db.QueryRowContext(ctx, "SELECT media FROM texts WHERE owner = ? AND chat = ? AND id = ?",
-		owner, C.GoString(chat), C.GoString(id)).Scan(&payload)
+	payload, expiresAt, err := store.attachmentReference(ctx, owner, C.GoString(chat), C.GoString(id))
 	message := &waE2E.Message{}
 	if err != nil || proto.Unmarshal(payload, message) != nil {
 		return C.CString("A referência do anexo não está disponível.")
@@ -390,6 +434,13 @@ func DownloadLinkAttachment(path, chat, id, cache *C.char, result **C.char) *C.c
 	if err != nil || len(data) == 0 || len(data) > maxAttachmentBytes {
 		return C.CString("O WhatsApp não entregou o anexo. Ele pode ter expirado.")
 	}
+	if (kind == "voice" || kind == "audio") && bytes.HasPrefix(data, []byte("OggS")) {
+		wav, decodeErr := voicePlaybackWAV(ctx, data)
+		if decodeErr != nil {
+			return C.CString("Este áudio Ogg Opus não pôde ser preparado para reprodução.")
+		}
+		name, data = "audio.wav", wav
+	}
 	if kind == "sticker" {
 		config, err := webp.DecodeConfig(bytes.NewReader(data))
 		if err == nil && config.Width <= 1024 && config.Height <= 1024 {
@@ -401,7 +452,14 @@ func DownloadLinkAttachment(path, chat, id, cache *C.char, result **C.char) *C.c
 			}
 		}
 	}
-	folder, err := os.MkdirTemp(C.GoString(cache), "retrozap-media-")
+	prefix := "retrozap-media-"
+	if expiresAt > 0 {
+		if time.Now().Unix() >= expiresAt {
+			return C.CString("Este anexo expirou.")
+		}
+		prefix = fmt.Sprintf("retrozap-media-expiring-%d-", expiresAt)
+	}
+	folder, err := os.MkdirTemp(C.GoString(cache), prefix)
 	if err != nil {
 		return C.CString("Não foi possível criar a prévia no iPod.")
 	}
@@ -409,6 +467,18 @@ func DownloadLinkAttachment(path, chat, id, cache *C.char, result **C.char) *C.c
 	if err := os.WriteFile(file, data, 0600); err != nil {
 		os.Remove(folder)
 		return C.CString("Não foi possível salvar a prévia no iPod.")
+	}
+	if expiresAt > 0 {
+		remaining := time.Until(time.Unix(expiresAt, 0))
+		if remaining <= 0 {
+			_ = os.Remove(file)
+			_ = os.Remove(folder)
+			return C.CString("Este anexo expirou.")
+		}
+		time.AfterFunc(remaining, func() {
+			_ = os.Remove(file)
+			_ = os.Remove(folder)
+		})
 	}
 	*result = C.CString(file)
 	return nil

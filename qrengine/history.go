@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS chat_flags (
 	owner TEXT NOT NULL, chat TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
 	deleted_before INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner, chat)
 );
-`+chatOptionsSchema+deliverySchema+expirySchema)
+`+chatOptionsSchema+deliverySchema+expirySchema+syncMarksSchema)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -243,7 +243,8 @@ func (store *historyStore) messages(ctx context.Context, owner, chat string, lim
 		return nil, false, err
 	}
 	rows, err := store.db.QueryContext(ctx, `
-SELECT t.id, t.remote, t.body, t.sent_at, t.outgoing, t.kind, t.filename, COALESCE(s.sender, '') AS sender
+SELECT t.id, t.remote, t.body, t.sent_at, t.outgoing, t.kind, t.filename, COALESCE(s.sender, '') AS sender,
+(SELECT COALESCE(MAX(e.expires_at),0) FROM message_expiry e WHERE e.owner=t.owner AND e.chat=t.chat AND e.id=t.id)
 FROM texts t LEFT JOIN message_senders s ON s.owner = t.owner AND s.chat = t.chat AND s.id = t.id
 WHERE t.owner = ? AND t.chat = ? ORDER BY t.sent_at DESC, t.id DESC LIMIT ?`, owner, chat, limit+1)
 	if err != nil {
@@ -270,7 +271,7 @@ func scanHistoryRows(rows *sql.Rows, chat string) ([]chatMessage, error) {
 	for rows.Next() {
 		message := chatMessage{Chat: chat}
 		if err := rows.Scan(&message.ID, &message.Remote, &message.Text, &message.Time,
-			&message.Outgoing, &message.Kind, &message.Filename, &message.Sender); err != nil {
+			&message.Outgoing, &message.Kind, &message.Filename, &message.Sender, &message.ExpiresAt); err != nil {
 			return nil, err
 		}
 		result = append(result, message)

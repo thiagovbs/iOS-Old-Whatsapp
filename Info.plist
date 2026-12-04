@@ -26,6 +26,12 @@
     <true/>
     <key>MinimumOSVersion</key>
     <string>12.0</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Use a câmera para tirar fotos e gravar vídeos para suas conversas.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Use o microfone para gravar mensagens de voz e o áudio de vídeos.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Escolha fotos e vídeos da fototeca para enviar nas conversas.</string>
     <key>UIDeviceFamily</key>
     <array><integer>1</integer></array>
     <key>UISupportedInterfaceOrientations</key>

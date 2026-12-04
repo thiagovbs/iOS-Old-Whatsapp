@@ -4,9 +4,13 @@
 #import <QuickLook/QuickLook.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
+#import <PDFKit/PDFKit.h>
+#import <SafariServices/SafariServices.h>
 #import <ImageIO/ImageIO.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "qrengine.h"
 
 static BOOL MakeGIFVideo(NSURL *input, NSURL *output) {
@@ -118,6 +122,11 @@ static id DecodeJSON(char *raw) {
     NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
     free(raw);
     return [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+}
+
+static NSString *JSONString(id value) {
+    NSData *encoded = [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
+    return encoded ? [[NSString alloc] initWithData:encoded encoding:NSUTF8StringEncoding] : nil;
 }
 
 static NSDictionary *Snapshot(NSString *path) {
@@ -282,34 +291,222 @@ static UIImage *MenuIcon(NSUInteger index) {
 @property (nonatomic, copy) NSArray<NSArray *> *sections;
 @property (nonatomic, copy) NSArray<NSString *> *headings;
 @property (nonatomic, copy) void (^openAttachment)(NSDictionary *);
+@property (nonatomic) BOOL mediaBrowser;
+@property (nonatomic) NSInteger category;
 @end
 
 @implementation RetroGalleryController
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return self.sections.count; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.sections[section].count; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    if (!self.mediaBrowser) return;
+    UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:self.headings];
+    tabs.selectedSegmentIndex = 0;
+    tabs.tintColor = Color(0x075E54);
+    [tabs addTarget:self action:@selector(selectCategory:) forControlEvents:UIControlEventValueChanged];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 54)];
+    tabs.frame = CGRectInset(header.bounds, 12, 10);
+    tabs.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [header addSubview:tabs];
+    self.tableView.tableHeaderView = header;
+    [self selectCategory:tabs];
+}
+- (void)selectCategory:(UISegmentedControl *)tabs {
+    self.category = tabs.selectedSegmentIndex;
+    BOOL empty = self.sections[self.category].count == 0;
+    if (empty) {
+        UILabel *label = [[UILabel alloc] init];
+        label.text = @[@"Nenhuma mídia", @"Nenhum link", @"Nenhum documento"][self.category];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.textColor = Color(0x52615E);
+        label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+        self.tableView.backgroundView = label;
+    } else {
+        self.tableView.backgroundView = nil;
+    }
+    [self.tableView reloadData];
+    [self.tableView setContentOffset:CGPointMake(0, -self.tableView.adjustedContentInset.top) animated:NO];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return self.mediaBrowser ? 1 : self.sections.count; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    NSUInteger count = self.sections[self.mediaBrowser ? self.category : section].count;
+    return self.mediaBrowser && self.category == 0 ? (count + 2) / 3 : count;
+}
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return self.headings[section];
+    return self.mediaBrowser ? nil : self.headings[section];
+}
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return self.mediaBrowser && self.category == 0 ? floor(tableView.bounds.size.width / 3) : 60;
+}
+- (void)openMediaTile:(UIButton *)button {
+    NSArray *media = self.sections.firstObject;
+    if (self.openAttachment && button.tag >= 0 && (NSUInteger)button.tag < media.count) {
+        self.openAttachment(media[button.tag]);
+    }
+}
+- (UITableViewCell *)mediaTilesForRow:(NSInteger)row {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UIStackView *tiles = [[UIStackView alloc] init];
+    tiles.translatesAutoresizingMaskIntoConstraints = NO;
+    tiles.spacing = 2;
+    tiles.distribution = UIStackViewDistributionFillEqually;
+    NSArray *media = self.sections.firstObject;
+    for (NSInteger slot = 0; slot < 3; slot++) {
+        NSInteger index = row * 3 + slot;
+        if ((NSUInteger)index >= media.count) {
+            [tiles addArrangedSubview:[[UIView alloc] init]];
+            continue;
+        }
+        NSDictionary *entry = media[index];
+        UIButton *tile = [UIButton buttonWithType:UIButtonTypeCustom];
+        tile.tag = index;
+        tile.clipsToBounds = YES;
+        tile.backgroundColor = Color(0xDBECE5);
+        tile.imageView.contentMode = UIViewContentModeScaleAspectFill;
+        NSString *kind = entry[@"kind"];
+        NSData *bytes = [entry[@"thumbnail"] length] ? [[NSData alloc] initWithBase64EncodedString:entry[@"thumbnail"] options:0] : nil;
+        UIImage *thumbnail = bytes ? [UIImage imageWithData:bytes] : nil;
+        if (thumbnail) {
+            [tile setBackgroundImage:thumbnail forState:UIControlStateNormal];
+            tile.contentMode = UIViewContentModeScaleAspectFill;
+        }
+        NSString *label = @{@"video": @"▶", @"gif": @"GIF", @"audio": @"♪", @"voice": @"♪",
+                             @"image": @"Foto", @"sticker": @"Figurinha"}[kind] ?: @"Mídia";
+        if (!thumbnail || [@[@"video", @"gif"] containsObject:kind]) {
+            [tile setTitle:label forState:UIControlStateNormal];
+            [tile setTitleColor:thumbnail ? [UIColor whiteColor] : Color(0x075E54) forState:UIControlStateNormal];
+            tile.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+        }
+        tile.accessibilityLabel = [NSString stringWithFormat:@"%@ · %@", entry[@"text"] ?: label, MessageTime(entry[@"time"])];
+        [tile addTarget:self action:@selector(openMediaTile:) forControlEvents:UIControlEventTouchUpInside];
+        [tiles addArrangedSubview:tile];
+    }
+    [cell.contentView addSubview:tiles];
+    [NSLayoutConstraint activateConstraints:@[
+        [tiles.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor],
+        [tiles.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-2],
+        [tiles.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor],
+        [tiles.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor]
+    ]];
+    return cell;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.mediaBrowser && self.category == 0) return [self mediaTilesForRow:indexPath.row];
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"gallery"];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"gallery"];
-    NSDictionary *entry = self.sections[indexPath.section][indexPath.row];
+    NSDictionary *entry = self.sections[self.mediaBrowser ? self.category : indexPath.section][indexPath.row];
     cell.textLabel.text = [entry[@"filename"] length] ? entry[@"filename"] : entry[@"text"];
-    cell.detailTextLabel.text = MessageTime(entry[@"time"]);
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.detailTextLabel.text = entry[@"subtitle"] ?: (entry[@"time"] ? MessageTime(entry[@"time"]) : nil);
+    if (self.mediaBrowser && self.category == 1) {
+        NSURL *url = entry[@"url"];
+        cell.textLabel.text = url.host ?: entry[@"text"];
+        cell.detailTextLabel.text = url.absoluteString;
+        cell.imageView.image = MenuIcon(1);
+    } else if (self.mediaBrowser) {
+        NSString *extension = [entry[@"filename"] pathExtension].uppercaseString;
+        if (extension.length) cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", extension, cell.detailTextLabel.text];
+        cell.imageView.image = MenuIcon(1);
+    }
+    cell.accessoryType = self.openAttachment || entry[@"url"] ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
     return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    NSDictionary *entry = self.sections[indexPath.section][indexPath.row];
+    if (self.mediaBrowser && self.category == 0) return;
+    NSDictionary *entry = self.sections[self.mediaBrowser ? self.category : indexPath.section][indexPath.row];
     NSURL *url = entry[@"url"];
-    if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+    if (url) {
+        SFSafariViewController *browser = [[SFSafariViewController alloc] initWithURL:url];
+        [self presentViewController:browser animated:YES completion:nil];
+    }
     else if (self.openAttachment) self.openAttachment(entry);
 }
 @end
 
+@interface RetroTimedPreview : UIViewController
+@property (nonatomic, strong) NSURL *file;
+@property (nonatomic, copy) NSString *kind;
+@property (nonatomic) NSTimeInterval deadline;
+@property (nonatomic, strong) NSTimer *expiryTimer;
+@property (nonatomic, strong) AVPlayerViewController *video;
+@property (nonatomic, copy) void (^cleanup)(void);
+@end
+
+@implementation RetroTimedPreview
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
+    self.title = @"Anexo temporário";
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+        target:self action:@selector(close)];
+    NSTimeInterval remaining = self.deadline - NSDate.date.timeIntervalSince1970;
+    if (remaining <= 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self close]; });
+        return;
+    }
+    self.expiryTimer = [NSTimer timerWithTimeInterval:remaining target:self selector:@selector(close)
+        userInfo:nil repeats:NO];
+    [[NSRunLoop mainRunLoop] addTimer:self.expiryTimer forMode:NSRunLoopCommonModes];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(close)
+        name:UIApplicationDidEnterBackgroundNotification object:nil];
+    UIView *content = nil;
+    if ([@[@"image", @"sticker"] containsObject:self.kind]) {
+        UIImageView *image = [[UIImageView alloc] initWithImage:[UIImage imageWithContentsOfFile:self.file.path]];
+        image.contentMode = UIViewContentModeScaleAspectFit;
+        if (image.image) content = image;
+    } else if ([@[@"video", @"gif"] containsObject:self.kind]) {
+        self.video = [[AVPlayerViewController alloc] init];
+        self.video.allowsPictureInPicturePlayback = NO;
+        self.video.player = [AVPlayer playerWithURL:self.file];
+        self.video.player.allowsExternalPlayback = NO;
+        [self addChildViewController:self.video];
+        content = self.video.view;
+    } else if ([self.file.pathExtension.lowercaseString isEqualToString:@"pdf"]) {
+        PDFView *pdf = [[PDFView alloc] init];
+        pdf.document = [[PDFDocument alloc] initWithURL:self.file];
+        pdf.autoScales = YES;
+        if (pdf.document) content = pdf;
+    }
+    if (!content) {
+        UILabel *label = [[UILabel alloc] init];
+        label.text = @"Prévia indisponível para este formato.";
+        label.textAlignment = NSTextAlignmentCenter;
+        label.textColor = UIColor.whiteColor;
+        label.numberOfLines = 0;
+        content = label;
+    }
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:content];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [content.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [content.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [content.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [content.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor]
+    ]];
+    [self.video didMoveToParentViewController:self];
+}
+- (void)close {
+    [self.expiryTimer invalidate];
+    self.expiryTimer = nil;
+    [self.video.player pause];
+    [self.video.player replaceCurrentItemWithPlayerItem:nil];
+    if (self.cleanup) self.cleanup();
+    self.cleanup = nil;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.navigationController.isBeingDismissed) [self close];
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+@end
+
 @interface RetroChatController : UIViewController <UITableViewDataSource, UITableViewDelegate,
-    UIDocumentPickerDelegate, QLPreviewControllerDataSource, QLPreviewControllerDelegate>
+    UIDocumentPickerDelegate, QLPreviewControllerDataSource, QLPreviewControllerDelegate,
+    UIImagePickerControllerDelegate, UINavigationControllerDelegate, AVAudioRecorderDelegate, AVAudioPlayerDelegate>
 @property (nonatomic, copy) NSString *accountPath;
 @property (nonatomic, copy) NSString *chat;
 @property (nonatomic, copy) NSArray<NSDictionary *> *messages;
@@ -333,6 +530,11 @@ static UIImage *MenuIcon(NSUInteger index) {
 @property (nonatomic, copy) NSDictionary *replyTarget;
 @property (nonatomic, strong) UIButton *replyPreview;
 @property (nonatomic) BOOL protectedChat;
+@property (nonatomic, strong) UIButton *microphone;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *mentions;
+#define RETRO_CAPTURE_PROPERTIES
+#include "RetroCapture.inc"
+#undef RETRO_CAPTURE_PROPERTIES
 @end
 
 @implementation RetroChatController
@@ -369,13 +571,29 @@ static UIImage *MenuIcon(NSUInteger index) {
     [self.send setTitle:@"Enviar" forState:UIControlStateNormal];
     [self.send addTarget:self action:@selector(sendMessage) forControlEvents:UIControlEventTouchUpInside];
     [self.send setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    self.microphone = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.microphone.accessibilityLabel = @"Gravar mensagem de voz";
+    [self.microphone setTitle:@"🎙" forState:UIControlStateNormal];
+    [self.microphone addTarget:self action:@selector(recordVoiceMessage) forControlEvents:UIControlEventTouchUpInside];
+    [self.microphone setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
     self.attach = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.attach setImage:MenuIcon(1) forState:UIControlStateNormal];
     self.attach.accessibilityLabel = @"Anexar arquivo";
     [self.attach addTarget:self action:@selector(chooseAttachment) forControlEvents:UIControlEventTouchUpInside];
     [self.table addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(messageMenu:)]];
-    UIStackView *input = [[UIStackView alloc] initWithArrangedSubviews:@[self.attach, self.draft, self.send]];
+    NSMutableArray *controls = [NSMutableArray arrayWithObjects:self.attach, self.draft, self.send, self.microphone, nil];
+    if ([self.chat hasSuffix:@"@g.us"]) {
+        UIButton *mention = [UIButton buttonWithType:UIButtonTypeSystem];
+        [mention setTitle:@"@" forState:UIControlStateNormal];
+        mention.accessibilityLabel = @"Mencionar participante";
+        [mention addTarget:self action:@selector(chooseMention) forControlEvents:UIControlEventTouchUpInside];
+        [mention setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [controls insertObject:mention atIndex:1];
+    }
+    UIStackView *input = [[UIStackView alloc] initWithArrangedSubviews:controls];
+    [self.draft addTarget:self action:@selector(updateComposerButtons) forControlEvents:UIControlEventEditingChanged];
+    [self updateComposerButtons];
     input.spacing = 10;
     self.replyPreview = [UIButton buttonWithType:UIButtonTypeSystem];
     self.replyPreview.hidden = YES;
@@ -405,6 +623,8 @@ static UIImage *MenuIcon(NSUInteger index) {
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(moveComposer:)
                                                  name:UIKeyboardWillChangeFrameNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(stopCaptureAndPlayback)
+        name:UIApplicationDidEnterBackgroundNotification object:nil];
     if (self.protectedChat) {
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(closeProtectedChat)
             name:UIApplicationDidEnterBackgroundNotification object:nil];
@@ -429,7 +649,14 @@ static UIImage *MenuIcon(NSUInteger index) {
     [super viewWillDisappear:animated];
     [self.timer invalidate];
     self.timer = nil;
+    if (self.isMovingFromParentViewController) [self stopCaptureAndPlayback];
     [self.view endEditing:YES];
+}
+
+- (void)updateComposerButtons {
+    BOOL hasText = [[self.draft.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] > 0;
+    self.send.hidden = !hasText;
+    self.microphone.hidden = hasText;
 }
 
 - (void)moveComposer:(NSNotification *)notice {
@@ -447,6 +674,8 @@ static UIImage *MenuIcon(NSUInteger index) {
     NSDictionary *snapshot = Snapshot(self.accountPath);
     BOOL connected = [snapshot[@"state"] isEqualToString:@"connected"];
     self.send.enabled = !self.sending && connected;
+    self.microphone.enabled = !self.sending && connected;
+    [self updateComposerButtons];
     self.attach.enabled = !self.sending && connected;
     self.olderButton.title = self.historyAnchor.length ? @"Recentes" : @"Mais antigas";
     self.olderButton.enabled = self.historyAnchor.length || (self.historyLimit < 1000 &&
@@ -541,6 +770,7 @@ static UIImage *MenuIcon(NSUInteger index) {
                          @[@"Figurinha WebP estática", @"sticker"], @[@"Áudio", @"audio"],
                          @[@"Vídeo MP4", @"video"], @[@"GIF", @"gif"]];
     __weak typeof(self) weakSelf = self;
+    [self addCaptureActions:choices];
     for (NSArray *option in options) {
         [choices addAction:[UIAlertAction actionWithTitle:option[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             RetroChatController *controller = weakSelf;
@@ -605,7 +835,13 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 
 - (void)sendAttachmentFile:(NSURL *)file coordinates:(NSString *)coordinates kind:(NSString *)kind {
-    if (self.sending) return;
+    BOOL captured = [file.lastPathComponent hasPrefix:@"retrozap-capture-"] &&
+        [file.URLByDeletingLastPathComponent.path.stringByStandardizingPath
+            isEqualToString:[NSTemporaryDirectory() stringByStandardizingPath]];
+    if (self.sending) {
+        if (captured) [[NSFileManager defaultManager] removeItemAtURL:file error:NULL];
+        return;
+    }
     self.sending = YES;
     self.send.enabled = NO;
     self.attach.enabled = NO;
@@ -647,6 +883,7 @@ static UIImage *MenuIcon(NSUInteger index) {
         }
         if (temporary) [[NSFileManager defaultManager] removeItemAtURL:temporary error:NULL];
         if (access) [file stopAccessingSecurityScopedResource];
+        if (captured) [[NSFileManager defaultManager] removeItemAtURL:file error:NULL];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.sending = NO;
             self.navigationItem.prompt = nil;
@@ -683,6 +920,15 @@ static UIImage *MenuIcon(NSUInteger index) {
 - (void)openAttachmentEntry:(NSDictionary *)entry presenter:(UIViewController *)presenter {
     NSString *kind = entry[@"kind"];
     if (![kind length] || self.downloading) return;
+    NSTimeInterval deadline = [entry[@"expiresAt"] doubleValue];
+    if (deadline > 0 && deadline <= NSDate.date.timeIntervalSince1970) {
+        [self notice:@"Este anexo expirou."];
+        return;
+    }
+    if ([self isPlayableAudioEntry:entry]) {
+        [self toggleAudioEntry:entry presenter:presenter];
+        return;
+    }
     if ([kind isEqualToString:@"location"]) {
         NSArray<NSString *> *lines = [entry[@"text"] componentsSeparatedByString:@"\n"];
         if (lines.count < 2) return;
@@ -717,7 +963,18 @@ static UIImage *MenuIcon(NSUInteger index) {
             if (!preview) { [self notice:error ?: @"Não foi possível abrir o anexo."]; return; }
             self.previewURL = preview;
             if (!presenter.view.window || presenter.presentedViewController) { [self discardPreview]; return; }
-            if ([QLPreviewController canPreviewItem:preview]) {
+            if (deadline > 0) {
+                if (deadline <= NSDate.date.timeIntervalSince1970) { [self discardPreview]; return; }
+                RetroTimedPreview *viewer = [[RetroTimedPreview alloc] init];
+                viewer.file = preview;
+                viewer.kind = kind;
+                viewer.deadline = deadline;
+                __weak typeof(self) weakSelf = self;
+                viewer.cleanup = ^{ [weakSelf discardPreview]; };
+                UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:viewer];
+                navigation.modalPresentationStyle = UIModalPresentationFullScreen;
+                [presenter presentViewController:navigation animated:YES completion:nil];
+            } else if ([QLPreviewController canPreviewItem:preview]) {
                 QLPreviewController *viewer = [[QLPreviewController alloc] init];
                 viewer.dataSource = self;
                 viewer.delegate = self;
@@ -781,6 +1038,14 @@ static UIImage *MenuIcon(NSUInteger index) {
     [sheet addAction:[UIAlertAction actionWithTitle:@"Mensagens temporárias" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [self chooseExpiry];
     }]];
+    if ([self.chat hasSuffix:@"@g.us"]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Participantes" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self openGroupMembersForMention:NO];
+        }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Convidar por link" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self showGroupInvite];
+        }]];
+    }
     if (![self.chat hasSuffix:@"@g.us"]) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"Bloquear contato" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
             [self confirmContactBlock];
@@ -789,6 +1054,179 @@ static UIImage *MenuIcon(NSUInteger index) {
     [sheet addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
     sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.firstObject;
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)openGroupMembersForMention:(BOOL)mention {
+    NSString *path = self.accountPath, *group = self.chat;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *result = DecodeJSON(ReadLinkGroupParticipants((char *)path.fileSystemRepresentation, (char *)group.UTF8String));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.navigationController.topViewController != self) return;
+            if (!result || result[@"error"]) {
+                [self notice:result[@"error"] ?: @"Não foi possível consultar os participantes."];
+                return;
+            }
+            NSMutableArray *rows = [NSMutableArray array];
+            for (NSDictionary *participant in result[@"participants"]) {
+                if (mention && [participant[@"self"] boolValue]) continue;
+                NSMutableDictionary *row = [participant mutableCopy];
+                row[@"text"] = participant[@"name"];
+                row[@"subtitle"] = [participant[@"admin"] boolValue] ? @"Administrador" : @"Participante";
+                [rows addObject:row];
+            }
+            RetroGalleryController *list = [[RetroGalleryController alloc] initWithStyle:UITableViewStyleGrouped];
+            list.title = mention ? @"Mencionar" : @"Participantes";
+            list.sections = @[rows];
+            list.headings = @[@"Participantes"];
+            __weak typeof(self) weakSelf = self;
+            __weak RetroGalleryController *weakList = list;
+            list.openAttachment = ^(NSDictionary *member) {
+                if ([member[@"self"] boolValue]) return;
+                if (mention) {
+                    [weakSelf insertMention:member];
+                    [weakSelf.navigationController popViewControllerAnimated:YES];
+                    return;
+                }
+                [weakSelf groupMemberActions:member presenter:weakList];
+            };
+            if (!mention) {
+                list.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                    target:self action:@selector(askGroupMemberNumber)];
+            }
+            [self.navigationController pushViewController:list animated:YES];
+        });
+    });
+}
+
+- (void)chooseMention {
+    if (self.replyTarget) {
+        [self notice:@"Envie a menção em uma nova mensagem."];
+        return;
+    }
+    [self openGroupMembersForMention:YES];
+}
+
+- (void)insertMention:(NSDictionary *)member {
+    NSString *jid = member[@"jid"];
+    NSString *user = [jid componentsSeparatedByString:@"@"].firstObject;
+    if (!user.length) return;
+    if (!self.mentions) self.mentions = [NSMutableDictionary dictionary];
+    NSString *token = [@"@" stringByAppendingString:user];
+    self.mentions[token] = jid;
+    NSString *draft = self.draft.text ?: @"";
+    if ([draft hasSuffix:@"@"]) draft = [draft substringToIndex:draft.length - 1];
+    self.draft.text = [NSString stringWithFormat:@"%@%@%@ ", draft,
+        draft.length && ![draft hasSuffix:@" "] ? @" " : @"", token];
+    [self updateComposerButtons];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (self.navigationController.topViewController == self) [self.draft becomeFirstResponder];
+    });
+}
+
+- (void)askGroupMemberNumber {
+    UIViewController *presenter = self.navigationController.topViewController;
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Adicionar participante"
+        message:@"Informe o número com código do país e DDD." preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.keyboardType = UIKeyboardTypePhonePad;
+        field.placeholder = @"+55 11 99999-0000";
+    }];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIAlertController *weakPrompt = prompt;
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Adicionar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *number = weakPrompt.textFields.firstObject.text ?: @"";
+        char *raw = NormalizeLinkRecipient((char *)number.UTF8String);
+        NSString *jid = raw ? [NSString stringWithUTF8String:raw] : nil;
+        free(raw);
+        if (jid) [self changeGroupMember:jid action:@"add" presenter:presenter];
+        else [self showGroupResult:@"Inclua o código do país e o DDD." presenter:presenter];
+    }]];
+    [presenter presentViewController:prompt animated:YES completion:nil];
+}
+
+- (void)groupMemberActions:(NSDictionary *)member presenter:(UIViewController *)presenter {
+    BOOL admin = [member[@"admin"] boolValue];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:member[@"name"]
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:admin ? @"Dispensar como administrador" : @"Tornar administrador"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self changeGroupMember:member[@"jid"] action:admin ? @"demote" : @"promote" presenter:presenter];
+        }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Remover do grupo" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Remover participante?"
+            message:member[@"name"] preferredStyle:UIAlertControllerStyleAlert];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Remover" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *item) {
+            [self changeGroupMember:member[@"jid"] action:@"remove" presenter:presenter];
+        }]];
+        [presenter presentViewController:confirm animated:YES completion:nil];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = presenter.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(presenter.view.bounds), CGRectGetMidY(presenter.view.bounds), 1, 1);
+    [presenter presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)showGroupResult:(NSString *)message presenter:(UIViewController *)presenter {
+    if (self.navigationController.topViewController != presenter) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"RetroZap" message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)changeGroupMember:(NSString *)jid action:(NSString *)action presenter:(UIViewController *)presenter {
+    NSString *path = self.accountPath, *group = self.chat;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *result = DecodeJSON(UpdateLinkGroupParticipant((char *)path.fileSystemRepresentation, (char *)group.UTF8String,
+            (char *)jid.UTF8String, (char *)action.UTF8String));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.navigationController.topViewController != presenter) return;
+            if (!result || result[@"error"]) {
+                [self showGroupResult:result[@"error"] ?: @"Não foi possível alterar o participante." presenter:presenter];
+                return;
+            }
+            [self.navigationController popViewControllerAnimated:NO];
+            [self openGroupMembersForMention:NO];
+        });
+    });
+}
+
+- (void)showGroupInvite {
+    NSString *path = self.accountPath, *group = self.chat;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *result = DecodeJSON(ReadLinkGroupInvite((char *)path.fileSystemRepresentation, (char *)group.UTF8String));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.navigationController.topViewController != self) return;
+            NSString *link = result[@"link"];
+            if (!link.length) { [self notice:result[@"error"] ?: @"Não foi possível obter o convite."]; return; }
+            UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[link] applicationActivities:nil];
+            share.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.firstObject;
+            [self presentViewController:share animated:YES completion:nil];
+        });
+    });
+}
+
+- (void)openGroupReceipts:(NSDictionary *)entry {
+    NSString *path = self.accountPath, *group = self.chat, *identifier = entry[@"id"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *result = DecodeJSON(ReadLinkGroupReceipts((char *)path.fileSystemRepresentation, (char *)group.UTF8String,
+            (char *)identifier.UTF8String));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.navigationController.topViewController != self) return;
+            if (!result || result[@"error"]) { [self notice:result[@"error"] ?: @"Não foi possível consultar os recibos."]; return; }
+            NSMutableArray *read = [NSMutableArray array], *delivered = [NSMutableArray array];
+            for (NSDictionary *receipt in result[@"receipts"]) {
+                NSMutableArray *section = [receipt[@"level"] intValue] == 5 ? read : delivered;
+                [section addObject:@{@"text": receipt[@"name"]}];
+            }
+            if (!read.count && !delivered.count) { [self notice:@"Nenhuma confirmação recebida para esta mensagem."]; return; }
+            RetroGalleryController *info = [[RetroGalleryController alloc] initWithStyle:UITableViewStyleGrouped];
+            info.title = @"Dados da mensagem";
+            info.sections = @[read, delivered];
+            info.headings = @[@"Lida por", @"Entregue a"];
+            [self.navigationController pushViewController:info animated:YES];
+        });
+    });
 }
 
 - (void)chooseExpiry {
@@ -832,13 +1270,13 @@ static UIImage *MenuIcon(NSUInteger index) {
 - (void)openGallery {
     NSString *path = self.accountPath, *chat = self.chat;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray *items = DecodeJSON(ReadLinkGallery((char *)path.fileSystemRepresentation, (char *)chat.UTF8String));
-        NSMutableArray *media = [NSMutableArray array], *links = [NSMutableArray array], *documents = [NSMutableArray array];
+        NSArray *media = DecodeJSON(ReadLinkGallery((char *)path.fileSystemRepresentation, (char *)chat.UTF8String, "media"));
+        NSArray *documents = DecodeJSON(ReadLinkGallery((char *)path.fileSystemRepresentation, (char *)chat.UTF8String, "documents"));
+        NSArray *items = DecodeJSON(ReadLinkGallery((char *)path.fileSystemRepresentation, (char *)chat.UTF8String, "links"));
+        NSMutableArray *links = [NSMutableArray array];
         NSDataDetector *detector = [NSDataDetector dataDetectorWithTypes:NSTextCheckingTypeLink error:NULL];
         for (NSDictionary *entry in items) {
-            NSString *kind = entry[@"kind"], *body = entry[@"text"];
-            if ([kind isEqualToString:@"document"]) [documents addObject:entry];
-            else if (kind.length) [media addObject:entry];
+            NSString *body = entry[@"text"];
             [detector enumerateMatchesInString:body options:0 range:NSMakeRange(0, body.length)
                 usingBlock:^(NSTextCheckingResult *match, NSMatchingFlags flags, BOOL *stop) {
                     NSString *scheme = match.URL.scheme.lowercaseString;
@@ -849,11 +1287,12 @@ static UIImage *MenuIcon(NSUInteger index) {
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.navigationController.topViewController != self) return;
-            if (!items) { [self notice:@"Não foi possível consultar a galeria."]; return; }
+            if (!items || !media || !documents) { [self notice:@"Não foi possível consultar a galeria."]; return; }
             RetroGalleryController *gallery = [[RetroGalleryController alloc] initWithStyle:UITableViewStyleGrouped];
             gallery.title = @"Mídia, links e documentos";
             gallery.headings = @[@"Mídia", @"Links", @"Documentos"];
             gallery.sections = @[media, links, documents];
+            gallery.mediaBrowser = YES;
             __weak RetroGalleryController *viewer = gallery;
             __weak typeof(self) weakSelf = self;
             gallery.openAttachment = ^(NSDictionary *entry) {
@@ -911,10 +1350,20 @@ static UIImage *MenuIcon(NSUInteger index) {
     NSString *accountPath = self.accountPath;
     NSString *chat = self.chat;
     NSDictionary *reply = self.replyTarget;
+    NSMutableOrderedSet *addresses = [NSMutableOrderedSet orderedSet];
+    for (NSString *token in self.mentions) {
+        NSString *escaped = [NSRegularExpression escapedPatternForString:token];
+        NSString *pattern = [NSString stringWithFormat:@"(?<![\\p{L}\\p{N}_])%@(?![\\p{L}\\p{N}_])", escaped];
+        if ([text rangeOfString:pattern options:NSRegularExpressionSearch].location != NSNotFound) {
+            [addresses addObject:self.mentions[token]];
+        }
+    }
+    NSString *mentions = JSONString(addresses.array) ?: @"[]";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char *raw = reply ? ApplyLinkMessageAction((char *)accountPath.fileSystemRepresentation, (char *)chat.UTF8String,
             (char *)[reply[@"id"] UTF8String], "reply", (char *)text.UTF8String) :
-            SendLinkText((char *)accountPath.fileSystemRepresentation, (char *)chat.UTF8String, (char *)text.UTF8String);
+            SendLinkTextWithMentions((char *)accountPath.fileSystemRepresentation, (char *)chat.UTF8String,
+                (char *)text.UTF8String, (char *)mentions.UTF8String);
         NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
         free(raw);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -922,6 +1371,7 @@ static UIImage *MenuIcon(NSUInteger index) {
             if (!error && reply && [self.replyTarget isEqualToDictionary:reply]) [self clearReply];
             if (!error && [[self.draft.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] isEqualToString:text]) {
                 self.draft.text = @"";
+                [self.mentions removeAllObjects];
             }
             if (error && self.view.window) {
                 UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Mensagem"
@@ -986,7 +1436,7 @@ static UIImage *MenuIcon(NSUInteger index) {
     }]];
     NSArray *options = @[
         @[[entry[@"starred"] boolValue] ? @"Tirar dos favoritos" : @"Favoritar", [entry[@"starred"] boolValue] ? @"unstar" : @"star"],
-        @[[entry[@"pinned"] boolValue] ? @"Desafixar mensagem" : @"Fixar mensagem", [entry[@"pinned"] boolValue] ? @"unpin" : @"pin"]
+        @[[entry[@"pinned"] boolValue] ? @"Desafixar para todos" : @"Fixar para todos por 7 dias", [entry[@"pinned"] boolValue] ? @"unpin" : @"pin"]
     ];
     for (NSArray *option in options) {
         [menu addAction:[UIAlertAction actionWithTitle:option[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
@@ -1000,6 +1450,11 @@ static UIImage *MenuIcon(NSUInteger index) {
         [self presentMessageChoice:@"Encaminhar para" action:@"forward" entry:entry];
     }]];
     if ([entry[@"outgoing"] boolValue]) {
+        if ([self.chat hasSuffix:@"@g.us"]) {
+            [menu addAction:[UIAlertAction actionWithTitle:@"Dados da mensagem" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [self openGroupReceipts:entry];
+            }]];
+        }
         if (![entry[@"kind"] length]) {
             [menu addAction:[UIAlertAction actionWithTitle:@"Editar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                 [self presentMessageChoice:@"Editar mensagem" action:@"edit" entry:entry];
@@ -1092,7 +1547,8 @@ static UIImage *MenuIcon(NSUInteger index) {
     cell.selectionStyle = attachment ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
     cell.backgroundColor = [UIColor clearColor];
     UILabel *body = [[UILabel alloc] init];
-    body.text = attachment ? [entry[@"text"] stringByAppendingString:@"\nToque para abrir"] : entry[@"text"];
+    NSString *hint = [self audioActionForEntry:entry] ?: @"Toque para abrir";
+    body.text = attachment ? [NSString stringWithFormat:@"%@\n%@", entry[@"text"], hint] : entry[@"text"];
     body.numberOfLines = 0;
     body.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     UILabel *sender = [[UILabel alloc] init];
@@ -1152,6 +1608,7 @@ static UIImage *MenuIcon(NSUInteger index) {
     ]];
     return cell;
 }
+#include "RetroCapture.inc"
 @end
 
 @interface RetroHomeController : UIViewController <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
@@ -1177,21 +1634,46 @@ static UIImage *MenuIcon(NSUInteger index) {
 @property (nonatomic) BOOL readingChats;
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *accountUnread;
 @property (nonatomic) BOOL readingAccountUnread;
+@property (nonatomic, copy) NSString *removingAccountID;
 @property (nonatomic, strong) UISearchBar *searchEntry;
 - (void)openNotice:(NSDictionary *)notice;
 @end
 
 @implementation RetroHomeController
 
+- (void)pruneExpiredPreviewFiles {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSFileManager *files = NSFileManager.defaultManager;
+        NSURL *cache = [files URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+        NSString *prefix = @"retrozap-media-expiring-";
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        for (NSURL *entry in [files contentsOfDirectoryAtURL:cache includingPropertiesForKeys:nil options:0 error:NULL]) {
+            NSString *name = entry.lastPathComponent;
+            if (![name hasPrefix:prefix]) continue;
+            NSString *deadline = [[name substringFromIndex:prefix.length] componentsSeparatedByString:@"-"].firstObject;
+            long long seconds = deadline.longLongValue;
+            if (seconds > 0 && seconds <= now) [files removeItemAtURL:entry error:NULL];
+        }
+    });
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self pruneExpiredPreviewFiles];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(pruneExpiredPreviewFiles)
+        name:UIApplicationWillEnterForegroundNotification object:nil];
     self.view.backgroundColor = Color(0xF5F7F6);
     self.view.tintColor = Color(0x075E54);
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     self.accounts = [defaults arrayForKey:@"RetroZapAccounts"] ?:
         @[@{@"id": @"principal", @"name": @"Conta principal"}];
     self.paths = [NSMutableDictionary dictionary];
-    self.activeID = [defaults stringForKey:@"RetroZapActiveAccount"] ?: @"principal";
+    NSString *preferred = [defaults stringForKey:@"RetroZapActiveAccount"];
+    self.activeID = nil;
+    for (NSDictionary *entry in self.accounts) {
+        if ([entry[@"id"] isEqualToString:preferred]) self.activeID = preferred;
+    }
+    if (!self.activeID) self.activeID = self.accounts.firstObject[@"id"];
     [self prepareLayout];
     for (NSDictionary *entry in self.accounts) {
         if (![entry[@"id"] isEqualToString:self.activeID] && [entry[@"linked"] boolValue]) {
@@ -1199,7 +1681,8 @@ static UIImage *MenuIcon(NSUInteger index) {
             if (path) StartLinkSession((char *)path.fileSystemRepresentation);
         }
     }
-    [self openAccount:self.activeID];
+    if (self.activeID) [self openAccount:self.activeID];
+    else [self showAccounts];
 }
 
 - (void)prepareLayout {
@@ -1319,6 +1802,7 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 
 - (void)openAccount:(NSString *)account {
+    if (!account.length || [account isEqualToString:self.removingAccountID]) return;
     self.activeID = account;
     self.storedChats = nil;
     self.activePath = [self pathForAccount:account];
@@ -1328,6 +1812,7 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 
 - (NSString *)pathForAccount:(NSString *)account {
+    if (!account.length || [account isEqualToString:self.removingAccountID]) return nil;
     NSString *path = self.paths[account];
     if (!path) {
         path = AccountPath(account);
@@ -1341,6 +1826,10 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 
 - (void)showChats {
+    if (!self.activeID.length) {
+        [self showAccounts];
+        return;
+    }
     [self.table setEditing:NO animated:NO];
     self.showingAccounts = NO;
     self.showingArchived = NO;
@@ -1360,11 +1849,107 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 
 - (void)addAccount {
-    NSDictionary *entry = @{@"id": [NSUUID UUID].UUIDString,
-                            @"name": [NSString stringWithFormat:@"Conta %lu", (unsigned long)self.accounts.count + 1]};
+    NSString *name;
+    NSUInteger number = self.accounts.count + 1;
+    do {
+        name = [NSString stringWithFormat:@"Conta %lu", (unsigned long)number++];
+    } while ([[self.accounts valueForKey:@"name"] containsObject:name]);
+    NSDictionary *entry = @{@"id": [NSUUID UUID].UUIDString, @"name": name};
     self.accounts = [self.accounts arrayByAddingObject:entry];
     [[NSUserDefaults standardUserDefaults] setObject:self.accounts forKey:@"RetroZapAccounts"];
     [self openAccount:entry[@"id"]];
+}
+
+- (void)accountOptions:(NSDictionary *)row {
+    NSString *identifier = row[@"id"];
+    if (!identifier.length || self.removingAccountID || self.presentedViewController) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:row[@"title"]
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Renomear conexão" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self renameAccount:identifier currentName:row[@"title"]];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Excluir conexão" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [self confirmRemoveAccount:identifier name:row[@"title"]];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.table;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.table.bounds), CGRectGetMidY(self.table.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)renameAccount:(NSString *)identifier currentName:(NSString *)currentName {
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Renomear conexão"
+        message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) { field.text = currentName; }];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIAlertController *weakPrompt = prompt;
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Salvar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *name = [weakPrompt.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!name.length) return;
+        NSMutableArray *updated = [self.accounts mutableCopy];
+        NSUInteger index = [updated indexOfObjectPassingTest:^BOOL(NSDictionary *entry, NSUInteger index, BOOL *stop) {
+            return [entry[@"id"] isEqualToString:identifier];
+        }];
+        if (index == NSNotFound) return;
+        NSMutableDictionary *entry = [updated[index] mutableCopy];
+        entry[@"name"] = name;
+        updated[index] = entry;
+        self.accounts = updated;
+        [NSUserDefaults.standardUserDefaults setObject:updated forKey:@"RetroZapAccounts"];
+        [self refresh];
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
+}
+
+- (void)confirmRemoveAccount:(NSString *)identifier name:(NSString *)name {
+    if (self.removingAccountID) return;
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Excluir conexão?"
+        message:[NSString stringWithFormat:@"A conexão “%@” e o histórico dela serão removidos deste iPod.", name]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Excluir do iPod" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [self removeAccount:identifier];
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
+}
+
+- (void)removeAccount:(NSString *)identifier {
+    NSString *path = [self pathForAccount:identifier];
+    if (!path.length || self.removingAccountID) return;
+    self.removingAccountID = identifier;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *raw = RemoveLocalLinkAccount((char *)path.fileSystemRepresentation);
+        NSString *error = raw ? [NSString stringWithUTF8String:raw] : nil;
+        free(raw);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.removingAccountID = nil;
+            if (error) {
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Excluir conexão"
+                    message:error preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                [self presentViewController:alert animated:YES completion:nil];
+                return;
+            }
+            NSMutableArray *remaining = [NSMutableArray array];
+            for (NSDictionary *entry in self.accounts) {
+                if (![entry[@"id"] isEqualToString:identifier]) [remaining addObject:entry];
+            }
+            self.accounts = remaining;
+            [self.paths removeObjectForKey:identifier];
+            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            [defaults setObject:remaining forKey:@"RetroZapAccounts"];
+            if ([self.activeID isEqualToString:identifier]) {
+                NSString *next = remaining.firstObject[@"id"];
+                self.activeID = nil;
+                self.activePath = nil;
+                self.storedChats = nil;
+                self.chatRevision++;
+                [defaults removeObjectForKey:@"RetroZapActiveAccount"];
+                if (next) [self openAccount:next];
+            }
+            [self showAccounts];
+        });
+    });
 }
 
 - (void)refresh {
@@ -1508,7 +2093,11 @@ static UIImage *MenuIcon(NSUInteger index) {
 
 - (void)updateChatActions {
     if (self.showingAccounts) {
-        self.navigationItem.leftBarButtonItem = nil;
+        if (self.navigationItem.leftBarButtonItem.action != @selector(addAccount)) {
+            self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                target:self action:@selector(addAccount)];
+            self.navigationItem.leftBarButtonItem.accessibilityLabel = @"Adicionar conta";
+        }
         if (self.navigationItem.rightBarButtonItem.action != @selector(showBlockedContacts)) {
             self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Bloqueados"
                 style:UIBarButtonItemStylePlain target:self action:@selector(showBlockedContacts)];
@@ -1625,10 +2214,11 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 
 - (void)longPressConversation:(UILongPressGestureRecognizer *)press {
-    if (press.state != UIGestureRecognizerStateBegan || self.table.isEditing || self.showingAccounts) return;
+    if (press.state != UIGestureRecognizerStateBegan || self.table.isEditing) return;
     NSIndexPath *index = [self.table indexPathForRowAtPoint:[press locationInView:self.table]];
     if (!index || index.row >= (NSInteger)self.rows.count) return;
     NSDictionary *row = self.rows[index.row];
+    if (self.showingAccounts) { [self accountOptions:row]; return; }
     if (row[@"chat"]) [self presentChatActions:@[row[@"chat"]] title:row[@"title"] anchor:nil];
 }
 
@@ -1746,6 +2336,64 @@ static UIImage *MenuIcon(NSUInteger index) {
 
 - (void)newChat {
     if (!self.activePath) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Nova conversa" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Novo grupo" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self createGroupPrompt];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Novo contato" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self openNewContact];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMaxY(self.view.bounds) - 50, 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)createGroupPrompt {
+    NSString *path = self.activePath;
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Novo grupo"
+        message:@"Separe os números por vírgula e inclua o código do país e o DDD." preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) { field.placeholder = @"Nome do grupo"; }];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"+55 11 99999-0000, +55 21 …";
+        field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIAlertController *weakPrompt = prompt;
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Criar grupo" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *name = weakPrompt.textFields.firstObject.text ?: @"";
+        NSString *numbers = weakPrompt.textFields.lastObject.text ?: @"";
+        NSMutableArray *members = [NSMutableArray array];
+        for (NSString *number in [numbers componentsSeparatedByString:@","]) {
+            char *raw = NormalizeLinkRecipient((char *)number.UTF8String);
+            if (!raw) { [self showInvalidNumber]; return; }
+            [members addObject:[NSString stringWithUTF8String:raw]];
+            free(raw);
+        }
+        NSString *encoded = JSONString(members);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *result = DecodeJSON(CreateLinkGroup((char *)path.fileSystemRepresentation, (char *)name.UTF8String, (char *)encoded.UTF8String));
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (![self.activePath isEqualToString:path]) return;
+                NSString *message = result[@"error"] ?: result[@"warning"];
+                if (!result[@"chat"] || message) {
+                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:result[@"chat"] ? @"Grupo criado" : @"Novo grupo"
+                        message:message ?: @"Não foi possível criar o grupo." preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:result[@"chat"] ? @"Abrir grupo" : @"OK"
+                        style:UIAlertActionStyleDefault handler:^(UIAlertAction *item) {
+                            if (result[@"chat"]) [self openChat:result[@"chat"] title:result[@"name"]];
+                        }]];
+                    [self presentViewController:alert animated:YES completion:nil];
+                    return;
+                }
+                [self openChat:result[@"chat"] title:result[@"name"]];
+            });
+        });
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
+}
+
+- (void)openNewContact {
     UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Nova conversa"
         message:@"Informe o número com código do país e DDD." preferredStyle:UIAlertControllerStyleAlert];
     [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
@@ -1852,7 +2500,7 @@ static UIImage *MenuIcon(NSUInteger index) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.rows.count; }
 
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
-    return !self.showingAccounts && self.rows[indexPath.row][@"chat"] != nil;
+    return self.rows[indexPath.row][self.showingAccounts ? @"id" : @"chat"] != nil;
 }
 
 - (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1868,7 +2516,19 @@ static UIImage *MenuIcon(NSUInteger index) {
 }
 
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSString *chat = self.rows[indexPath.row][@"chat"];
+    NSDictionary *row = self.rows[indexPath.row];
+    if (self.showingAccounts && row[@"id"] && !self.removingAccountID) {
+        UIContextualAction *edit = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
+            title:@"Gerenciar" handler:^(UIContextualAction *action, UIView *view, void (^completion)(BOOL)) {
+                completion(YES);
+                [self accountOptions:row];
+            }];
+        edit.backgroundColor = Color(0x128C7E);
+        UISwipeActionsConfiguration *config = [UISwipeActionsConfiguration configurationWithActions:@[edit]];
+        config.performsFirstActionWithFullSwipe = NO;
+        return config;
+    }
+    NSString *chat = row[@"chat"];
     if (self.showingAccounts || self.chatActionPending || tableView.isEditing || !chat) return nil;
     NSString *path = self.activePath;
     NSString *action = self.showingArchived ? @"restore" : @"archive";

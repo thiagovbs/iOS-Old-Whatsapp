@@ -6,16 +6,19 @@ import "C"
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
 )
 
 type chatMessage struct {
-	ExpiresAt int64           `json:"-"`
+	ExpiresAt int64           `json:"expiresAt,omitempty"`
 	ID        types.MessageID `json:"id"`
 	Remote    string          `json:"-"`
 	Chat      string          `json:"chat"`
@@ -155,7 +158,7 @@ func convertMessage(ctx context.Context, client *whatsmeow.Client, event *events
 		QuoteID:   event.Message.GetExtendedTextMessage().GetContextInfo().GetStanzaID()}
 	expiration := messageExpiration(event.Message)
 	if event.IsEphemeral || expiration != 0 {
-		if expiration == 0 || text == "" {
+		if expiration == 0 {
 			return chatMessage{}, false
 		}
 		result.ExpiresAt = result.Time + int64(expiration)
@@ -181,15 +184,38 @@ func NormalizeLinkRecipient(recipient *C.char) *C.char {
 
 //export SendLinkText
 func SendLinkText(path, recipient, body *C.char) *C.char {
-	jid, err := types.ParseJID(C.GoString(recipient))
+	return sendLinkText(C.GoString(path), C.GoString(recipient), C.GoString(body), nil)
+}
+
+//export SendLinkTextWithMentions
+func SendLinkTextWithMentions(path, recipient, body, raw *C.char) *C.char {
+	var mentioned []string
+	value := C.GoString(raw)
+	if len(value) > 8192 || json.Unmarshal([]byte(value), &mentioned) != nil || len(mentioned) > 100 {
+		return C.CString("Menções inválidas.")
+	}
+	return sendLinkText(C.GoString(path), C.GoString(recipient), C.GoString(body), mentioned)
+}
+
+func sendLinkText(path, recipient, body string, mentioned []string) *C.char {
+	jid, err := types.ParseJID(recipient)
 	if err != nil || !isSupportedChat(jid) || jid.Device != 0 {
 		return C.CString("Destinatário inválido.")
 	}
-	text := strings.TrimSpace(C.GoString(body))
+	text := strings.TrimSpace(body)
 	if text == "" || len(text) > 4096 {
 		return C.CString("Digite uma mensagem de texto curta.")
 	}
-	value, ok := accounts.Load(C.GoString(path))
+	if len(mentioned) != 0 && jid.Server != types.GroupServer {
+		return C.CString("Menções a participantes estão disponíveis em grupos.")
+	}
+	for _, address := range mentioned {
+		participant, ok := parseGroupMemberJID(address)
+		if !ok || !strings.Contains(text, "@"+participant.User) {
+			return C.CString("Selecione um participante válido para mencionar.")
+		}
+	}
+	value, ok := accounts.Load(path)
 	if !ok {
 		return C.CString("Aguarde a conexão com o WhatsApp.")
 	}
@@ -210,7 +236,16 @@ func SendLinkText(path, recipient, body *C.char) *C.char {
 	if err != nil {
 		return C.CString("Não foi possível consultar o prazo desta conversa.")
 	}
-	response, err := client.SendMessage(ctx, jid, timedText(text, seconds, changedAt))
+	payload := timedText(text, seconds, changedAt)
+	if len(mentioned) != 0 {
+		if payload.ExtendedTextMessage == nil {
+			payload = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text: proto.String(text), ContextInfo: &waE2E.ContextInfo{},
+			}}
+		}
+		payload.ExtendedTextMessage.ContextInfo.MentionedJID = mentioned
+	}
+	response, err := client.SendMessage(ctx, jid, payload)
 	if err != nil {
 		return C.CString("Envio não confirmado. Confira no celular antes de tentar novamente.")
 	}

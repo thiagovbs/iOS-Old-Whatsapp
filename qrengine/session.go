@@ -42,13 +42,16 @@ type linkStatus struct {
 
 type accountSession struct {
 	sync.Mutex
-	status  linkStatus
-	client  *whatsmeow.Client
-	context context.Context
-	history *historyStore
-	owner   string
-	path    string
-	typing  chatTypingState
+	status   linkStatus
+	client   *whatsmeow.Client
+	context  context.Context
+	history  *historyStore
+	owner    string
+	path     string
+	typing   chatTypingState
+	cancel   context.CancelFunc
+	done     chan struct{}
+	removing bool
 }
 
 var accounts sync.Map
@@ -63,16 +66,17 @@ func (account *accountSession) setStatus(state, qr string) {
 	account.Unlock()
 }
 
-func (account *accountSession) run(path string) {
+func (account *accountSession) run(ctx context.Context, cancel context.CancelFunc, path string) {
 	defer func() {
 		account.Lock()
 		account.status.Busy = false
 		account.client = nil
 		account.context = nil
+		account.cancel = nil
+		close(account.done)
 		account.Unlock()
 	}()
 
-	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	timer := time.AfterFunc(3*time.Minute, cancel)
 	defer timer.Stop()
@@ -124,7 +128,8 @@ func (account *accountSession) run(path string) {
 	client.AddEventHandler(func(event any) {
 		switch value := event.(type) {
 		case *events.Message:
-			if account.receiveChatExpiry(ctx, client, value) || account.applyMessageProtocol(ctx, client, value) {
+			if account.receiveChatExpiry(ctx, client, value) || account.receiveMessagePin(ctx, client, value) ||
+				account.applyMessageProtocol(ctx, client, value) {
 				return
 			}
 			if message, ok := convertMessage(ctx, client, value); ok {
@@ -135,6 +140,8 @@ func (account *accountSession) run(path string) {
 			account.handleReceipt(ctx, client, value)
 		case *events.ChatPresence:
 			account.handleChatPresence(ctx, client, value)
+		case *events.Pin, *events.Star:
+			account.receiveSyncedMark(ctx, client, value)
 		case *events.JoinedGroup:
 			account.saveGroupName(client, value.JID, value.Name)
 		case *events.GroupInfo:
@@ -265,14 +272,17 @@ func StartLinkSession(path *C.char) {
 	account := value.(*accountSession)
 	account.Lock()
 	defer account.Unlock()
-	if account.status.Busy {
+	if account.status.Busy || account.removing {
 		return
 	}
 	account.status.State = "connecting"
 	account.status.QR = ""
 	account.status.Busy = true
 	account.status.HistoryError = false
-	go account.run(key)
+	ctx, cancel := context.WithCancel(context.Background())
+	account.cancel = cancel
+	account.done = make(chan struct{})
+	go account.run(ctx, cancel, key)
 }
 
 //export ReadLinkStatus
